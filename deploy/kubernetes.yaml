@@ -1,0 +1,52 @@
+# CableGram Community Edition on Kubernetes. SQLite lives on a persistent volume, so run ONE replica.
+#   kubectl create secret generic app-secrets --from-literal=SIGNUP_CODE="$(openssl rand -hex 12)" \
+#     --from-literal=SETTINGS_KEY="$(openssl rand -hex 32)" --from-literal=ADMIN_SETUP_CODE="$(openssl rand -hex 16)" \
+#     --from-literal=SUPERADMIN_EMAILS=you@example.com
+#   kubectl apply -f deploy/kubernetes.yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: cablegram, labels: { app: cablegram } }
+spec:
+  serviceName: cablegram
+  replicas: 1
+  selector: { matchLabels: { app: cablegram } }
+  template:
+    metadata: { labels: { app: cablegram } }
+    spec:
+      securityContext: { runAsNonRoot: true, runAsUser: 1000, fsGroup: 1000 }
+      containers:
+        - name: app
+          image: REGISTRY/cablegram-community:1.0.0 # the image you built and pushed
+          ports: [{ containerPort: 8787, name: http }]
+          envFrom: [{ secretRef: { name: app-secrets } }]
+          env:
+            - { name: EDITION, value: community }
+            - { name: ENVIRONMENT, value: production }
+            # One ingress in front of this server: use the address it reports, or everyone shares one sign-in limit.
+            - { name: TRUST_PROXY_HOPS, value: "1" }
+            - { name: PUBLIC_URL, value: "https://chat.example.com" }
+            - { name: DB_PATH, value: /data/app.db }
+          volumeMounts: [{ name: data, mountPath: /data }, { name: tmp, mountPath: /tmp }]
+          readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 30 }
+          resources: { requests: { cpu: 250m, memory: 256Mi }, limits: { memory: 1Gi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+      volumes: [{ name: tmp, emptyDir: {} }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 10Gi } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: cablegram }
+spec: { selector: { app: cablegram }, ports: [{ port: 80, targetPort: http, name: http }] }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: cablegram, annotations: { nginx.ingress.kubernetes.io/proxy-body-size: 4m } }
+spec:
+  # The secret with your certificate; cert-manager can create it.
+  tls: [{ hosts: [chat.example.com], secretName: cablegram-tls }]
+  rules:
+    - host: chat.example.com
+      http: { paths: [{ path: /, pathType: Prefix, backend: { service: { name: cablegram, port: { name: http } } } }] }

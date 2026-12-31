@@ -1,0 +1,1 @@
+{ "extends": "../../../tsconfig.base.json", "compilerOptions": { "outDir": "../dist-node", "rootDir": "..", "module": "NodeNext", "moduleResolution": "NodeNext", "types": ["node", "@cloudflare/workers-types"], "noEmit": false, "skipLibCheck": true }, "include": ["./*.ts", "../src/**/*.ts"] }

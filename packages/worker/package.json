@@ -1,0 +1,21 @@
+{
+  "name": "@cablegram/worker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The server and its web app",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "bundle": "node scripts/embed-ui.mjs && node node/build.mjs"
+  },
+  "dependencies": {
+    "@cablegram/protocol": "^0.1.0",
+    "@hono/node-server": "^2.1.11",
+    "hono": "^4.13.28",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "esbuild": "^0.28.2"
+  }
+}

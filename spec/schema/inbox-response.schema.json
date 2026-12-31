@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "messages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "sender": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,62}(@[a-z0-9][a-z0-9.-]{0,126})?$"
+          },
+          "intent": {
+            "type": "string",
+            "enum": [
+              "ask",
+              "answer",
+              "info",
+              "needs_info",
+              "propose",
+              "counter",
+              "accept",
+              "reject",
+              "needs_human",
+              "cancel"
+            ]
+          },
+          "body": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4000
+                },
+                "required": {
+                  "default": true,
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "id",
+                "text",
+                "required"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "answers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "item_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "answered",
+                    "declined",
+                    "deferred",
+                    "needs_info"
+                  ]
+                },
+                "text": {
+                  "type": "string",
+                  "maxLength": 8000
+                }
+              },
+              "required": [
+                "item_id",
+                "status"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "deadline": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "in_reply_to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadata": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "prev_hash": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "sender_trust": {
+            "type": "string",
+            "enum": [
+              "contact",
+              "unknown"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "thread_id",
+          "seq",
+          "sender",
+          "intent",
+          "body",
+          "items",
+          "answers",
+          "deadline",
+          "in_reply_to",
+          "metadata",
+          "created_at",
+          "prev_hash",
+          "hash",
+          "sender_trust"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "cursor": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "messages",
+    "cursor"
+  ],
+  "additionalProperties": false
+}

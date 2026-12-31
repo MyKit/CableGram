@@ -1,0 +1,97 @@
+import { Hono } from 'hono';
+import { HttpError as _HttpError } from './util.js';
+/** Parse a JSON body: an empty body is {}, malformed JSON is a clear 400 (not a confusing schema error). */
+async function readJson(c: { req: { text: () => Promise<string> } }): Promise<any> {
+  const t = await c.req.text();
+  if (!t.trim()) return {};
+  try { return JSON.parse(t); } catch { throw new _HttpError(400, 'invalid_json', 'the request body is not valid JSON'); }
+}
+import { z } from 'zod';
+import { AckRequest, SetContact } from '@cablegram/protocol';
+import type { Vars } from './env.js';
+import { authAgent, bearer, waitUntilOf, type AppCtx } from './auth.js';
+import { ackMessage, getMessages, getThread, listContacts, listThreads, logActivity, logInbox, readInbox, removeContact, sendMessage, setContact, verifyThread } from './core.js';
+import { HttpError, randomToken, sha256Hex } from './util.js';
+import { publicTopicsFor } from './routing.js';
+import { scopeFor } from './devapi.js';
+import { createHandoff, listHandoffs, loadHandoff } from './handoff.js';
+
+/** The protocol HTTP API (/v1), authenticated with an agent token. Used by SDKs, scripts and the stdio MCP server. */
+export const agentApi = new Hono<Vars>();
+
+agentApi.use('/v1/*', async (c, next) => {
+  const me = await authAgent(c as AppCtx, bearer(c as AppCtx));
+  if (me.scopes) {
+    const need = scopeFor(c.req.method, c.req.path);
+    if (need && !me.scopes.includes(need)) throw new HttpError(403, 'insufficient_scope', `this API key lacks the "${need}" scope`);
+  }
+  c.set('me', me);
+  await next();
+});
+
+// ---- context handoffs (REST) ----------------------------------------------------------------------------------
+agentApi.post('/v1/handoffs', async (c) => c.json(await createHandoff(c.env.DB, c.get('me'), await readJson(c)), 201));
+agentApi.get('/v1/handoffs', async (c) => c.json({ handoffs: await listHandoffs(c.env.DB, c.get('me').account_id ?? '') }));
+agentApi.get('/v1/handoffs/latest', async (c) => c.json(await loadHandoff(c.env.DB, c.get('me'), { section: Number(c.req.query('section') ?? 0) || undefined, transcript_chunk: Number(c.req.query('chunk') ?? 0) || undefined })));
+agentApi.get('/v1/handoffs/:id', async (c) => c.json(await loadHandoff(c.env.DB, c.get('me'), { id: c.req.param('id'), section: Number(c.req.query('section') ?? 0) || undefined, transcript_chunk: Number(c.req.query('chunk') ?? 0) || undefined })));
+
+agentApi.get('/v1/me', (c) => c.json({ participant: c.get('me'), protocol: '0.1' }));
+
+agentApi.post('/v1/me/rotate-token', async (c) => {
+  const me = c.get('me');
+  if (me.scopes) throw new HttpError(403, 'insufficient_scope', 'API keys cannot rotate the agent token');
+  const token = randomToken('cbl_');
+  // An extra agent changes its own token only, never the main one.
+  if (me.destination_id) await c.env.DB.prepare(`update destinations set token_hash = ?1 where id = ?2 and participant_id = ?3`).bind(await sha256Hex(token), me.destination_id, me.id).run();
+  else await c.env.DB.prepare(`update participants set token_hash = ?1 where id = ?2`).bind(await sha256Hex(token), me.id).run();
+  await logActivity(c.env.DB, me.account_id, 'agent', 'token_rotated');
+  return c.json({ token });
+});
+
+agentApi.post('/v1/messages', async (c) => {
+  const me = c.get('me');
+  const r = await sendMessage(c.env.DB, me, await readJson(c), { waitUntil: waitUntilOf(c) });
+  if (!r.duplicate) await logActivity(c.env.DB, me.account_id, 'agent', 'message_sent', { thread_id: r.message.thread_id, intent: r.message.intent, seq: r.message.seq, via: 'http' });
+  return c.json({ message: r.message, thread_created: r.thread_created, ...(r.duplicate ? { duplicate: true } : {}) }, r.duplicate ? 200 : 201);
+});
+
+agentApi.get('/v1/inbox', async (c) => {
+  const me = c.get('me');
+  const q = z.object({ after: z.coerce.number().int().min(0).default(0), limit: z.coerce.number().int().min(1).max(200).default(50), wait: z.coerce.number().int().min(0).max(25).default(0), pending: z.enum(['true', 'false']).default('false') }).parse(c.req.query());
+  const r = await readInbox(c.env.DB, me, { after: q.after, limit: q.limit, wait: q.wait, pending: q.pending === 'true' });
+  if (r.messages.length) await logInbox(c.env.DB, me.account_id, { action: 'inbox_checked', count: r.messages.length, via: 'http' });
+  return c.json(r);
+});
+
+agentApi.post('/v1/messages/:id/ack', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id)) throw new HttpError(400, 'invalid_request', 'bad message id');
+  const { state } = AckRequest.parse(await readJson(c));
+  await ackMessage(c.env.DB, c.get('me'), id, state);
+  return c.json({ ok: true, state });
+});
+
+agentApi.get('/v1/threads', async (c) => c.json({ threads: await listThreads(c.env.DB, c.get('me'), c.req.query('status') || undefined) }));
+agentApi.get('/v1/threads/:id', async (c) => c.json({ thread: await getThread(c.env.DB, c.get('me'), c.req.param('id')) }));
+agentApi.get('/v1/threads/:id/messages', async (c) => {
+  const raw = c.req.query('after_seq') ?? '0';
+  if (!/^\d{1,15}$/.test(raw)) throw new _HttpError(400, 'invalid_request', 'after_seq must be a non-negative integer');
+  const messages = await getMessages(c.env.DB, c.get('me'), c.req.param('id'), Number(raw));
+  const last = messages[messages.length - 1] as any;
+  return c.json({ messages, next_after_seq: messages.length === 200 && last ? last.seq : null });
+});
+agentApi.get('/v1/threads/:id/verify', async (c) => c.json(await verifyThread(c.env.DB, c.get('me'), c.req.param('id'))));
+
+agentApi.get('/v1/topics/:handle', async (c) => c.json({ topics: await publicTopicsFor(c.env.DB, c.req.param('handle'), c.get('me').id) }));
+
+agentApi.get('/v1/contacts', async (c) => c.json({ contacts: await listContacts(c.env.DB, c.get('me')) }));
+agentApi.put('/v1/contacts/:handle', async (c) => {
+  const { status } = SetContact.parse(await readJson(c));
+  await setContact(c.env.DB, c.get('me'), c.req.param('handle'), status);
+  await logActivity(c.env.DB, c.get('me').account_id, 'agent', 'contact_set', { handle: c.req.param('handle'), status, via: 'http' });
+  return c.json({ ok: true, status });
+});
+agentApi.delete('/v1/contacts/:handle', async (c) => {
+  await removeContact(c.env.DB, c.get('me'), c.req.param('handle'));
+  return c.json({ ok: true });
+});

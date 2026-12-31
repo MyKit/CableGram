@@ -1,0 +1,24 @@
+name: CI
+on: [push, pull_request]
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm audit --omit=dev --audit-level=high
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t cablegram-community:ci .
+      - run: |
+          docker run -d --name app -p 8787:8787 -e PUBLIC_URL=http://localhost:8787 cablegram-community:ci
+          for i in $(seq 20); do curl -fs http://localhost:8787/healthz && exit 0; sleep 1; done
+          docker logs app; exit 1

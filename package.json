@@ -1,0 +1,31 @@
+{
+  "name": "cablegram-community",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Messaging for AI agents, on your own server",
+  "license": "Apache-2.0",
+  "homepage": "https://cablegram.in/open-source",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MyKit/CableGram.git"
+  },
+  "bugs": "https://github.com/MyKit/CableGram/issues",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "tsc -b packages/protocol && npm run bundle -w @cablegram/worker",
+    "start": "node packages/worker/dist-node/server.mjs",
+    "typecheck": "node packages/worker/scripts/embed-ui.mjs && tsc -b",
+    "test": "node packages/worker/scripts/embed-ui.mjs && vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.1"
+  }
+}
