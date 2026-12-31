@@ -37,8 +37,14 @@ async function api(method, path, body) {
   memo.set(path, { text: JSON.stringify(r), at: Date.now() });
   return r;
 }
+/** A connection that drops for a moment should not be the end: reading is tried again, writing never, because it may have arrived. */
+async function request(path, init) {
+  for (let i = 0; ; i++) {
+    try { return await fetch(path, init); } catch (e) { if (init.method !== 'GET' || i === 2) throw e; await new Promise((r) => setTimeout(r, 600 * (i + 1))); }
+  }
+}
 async function call(method, path, body) {
-  const res = await fetch(path, { method, credentials: 'same-origin', headers: { 'x-requested-with': 'cablegram', ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  const res = await request(path, { method, credentials: 'same-origin', headers: { 'x-requested-with': 'cablegram', ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
   const json = await res.json().catch(() => ({}));
   if (!res.ok) { const e = new Error((json && json.error && json.error.message) || res.statusText); e.status = res.status; e.code = json && json.error && json.error.code; Track.failed(method, path, e); throw e; }
   Track.done(method, path, body, json);
@@ -114,7 +120,9 @@ async function boot() {
     Shell.setBrand(S.brand.color); clearBadge(); if (Push.can() && Notification.permission === 'granted') Push.reg().catch(() => {});
     document.title = S.brand.name;
     S.session = await who; if (S.session) Track.done('GET', '/api/session', null, S.session); // again, now that statistics know their ID
-  } catch (e) { render(h('div', { class: 'empty' }, 'Could not reach the server. ' + e.message)); return; }
+  } catch (e) { render(h('div', { class: 'empty' }, h('p', {}, e.status ? 'The server has a problem right now. ' + e.message : 'The server cannot be reached. Check your internet connection, VPN or ad blocker.'), h('button', { class: 'btn primary', onclick: () => location.reload() }, 'Try again')));
+    addEventListener('online', () => location.reload(), { once: true }); return;
+  }
   window.addEventListener('hashchange', () => route());
   route(); Track.ask();
 }
