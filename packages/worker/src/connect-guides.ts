@@ -30,7 +30,7 @@ const SAY = (brand: string) => `Type it as the start of a sentence: “CG check 
 export function connectGuides(base: string, brand: string): Guide[] {
   const url = `${base}/mcp`, id = brand.toLowerCase().replace(/[^a-z0-9]/g, '') || 'messages', q = encodeURIComponent;
   const b64 = btoa(JSON.stringify({ url }));
-  const allow = 'Sign in here if asked, then press Allow.', say = SAY(brand), at = '@' + brand;
+  const allow = 'Sign in here if asked, and it connects. If a small page asks, press Connect.', say = SAY(brand), at = '@' + brand;
   return [
     { id: 'claude', name: 'Claude', icon: 'claude', back: 'claude.ai',
       open: { label: 'Add to Claude', filled: true, url: `https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=${q(brand)}&connectorUrl=${q(url)}` },

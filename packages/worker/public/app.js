@@ -128,7 +128,7 @@ async function boot() {
 }
 function parts() { const [path, q] = location.hash.replace(/^#\/?/, '').split('?'); return { seg: path.split('/').filter(Boolean), q: new URLSearchParams(q || '') }; }
 /** Which sidebar entry a screen belongs to. */
-const navKey = ([a = 'chats', b]) => (a === 'admin' ? 'admin:' + ({ dashboard: 'analytics', students: 'reviews', guardians: 'reviews' }[b] || b || 'overview') : a === 'settings' ? (b === 'connect' ? 'connect' : 'settings') : a === 'billing' ? 'settings' : a === 'paste' || a === 'round' ? 'waiting' : ['waiting', 'requests', 'handoffs', 'dashboard', 'me'].includes(a) ? a : 'chats');
+const navKey = ([a = 'chats', b]) => (a === 'admin' ? 'admin:' + ({ dashboard: 'analytics', students: 'reviews', guardians: 'reviews' }[b] || b || 'overview') : a === 'settings' ? (b === 'connect' ? 'connect' : 'settings') : a === 'billing' ? 'settings' : a === 'paste' || a === 'round' ? 'waiting' : ['topics', 'waiting', 'requests', 'handoffs', 'dashboard', 'me'].includes(a) ? a : 'chats');
 const ghost = (n = 3) => h('div', { class: 'ghost', role: 'status', 'aria-label': 'Loading' }, Array.from({ length: n }, () => h('div')));
 /** Shows that the click arrived: the new entry lights up and the screen takes shape while its data is on the way. */
 function showClick(seg) {
@@ -171,7 +171,8 @@ async function openScreen() {
     switch (seg[0]) {
       // Already signed in: the address bar says where you are.
       case 'login': case 'signup': { location.replace('#/chats'); return; }
-      case undefined: case 'home': return await chats();
+      case undefined: case 'home': return await topicsScreen();
+      case 'topics': return await (seg[1] ? topicScreen(decodeURIComponent(seg[1]), seg[2]) : topicsScreen());
       case 'me': return await meScreen();
       case 'chats': return await chats(seg[1] ? decodeURIComponent(seg[1]) : null);
       case 'thread': return await chats(null, seg[1]);
@@ -271,7 +272,7 @@ async function joined(r, q, password) {
   if (r.token) sessionStorage.setItem('agent_token', r.token);
   S.session = await api('GET', '/api/session');
   if (goNext(q)) return;
-  location.hash = r.token ? '#/settings/connect?welcome=1' : '#/chats';
+  location.hash = r.token ? '#/settings/connect?welcome=1' : '#/topics';
   route();
 }
 /** After Google or GitHub: a new person picks a username; the owner of an existing account proves it with the password. */
@@ -284,8 +285,8 @@ async function finishScreen(token, q) {
     h('form', { onsubmit: submit }, isNew ? [join.top, join.bottom] : field('Password', pw), err, h('button', { class: 'btn primary block', type: 'submit' }, isNew ? 'Create account' : 'Connect ' + p.provider_name)),
     h('p', { class: 'small' }, h('a', { href: '#/login' }, 'Use another way to sign in'))));
 }
-/** After sign-in, continue an app connection the person started. Only our own consent page is a valid target. */
-function goNext(q) { const n = q.get('next') || ''; if (!n.startsWith('/oauth/authorize?') || (S.session && S.session.guardian)) return false; location.href = n; return true; }
+/** After sign-in, continue an app connection the person started. Only our own pages for that are a valid target. */
+function goNext(q) { const n = q.get('next') || ''; if (!/^\/oauth\/(authorize\?|permission\/pr_[\w-]+$)/.test(n) || (S.session && S.session.guardian)) return false; location.href = n; return true; }
 function authScreen(mode, q = new URLSearchParams()) {
   const isNew = mode === 'signup', err = h('div', {}, q.get('social_error') ? h('div', { class: 'banner bad mt' }, SOCIAL_ERROR[q.get('social_error')] || 'That did not work. Please try again.') : null);
   const kept = new URLSearchParams(); for (const k of ['next']) if (q.get(k)) kept.set(k, q.get(k));
@@ -357,7 +358,7 @@ async function chats(handle, threadId) {
   };
   search.addEventListener('keydown', async (e) => {
     if (e.key !== 'Enter' || !search.value.trim()) return;
-    try { const r = await api('GET', '/api/chat/search?q=' + encodeURIComponent(search.value.trim())); listEl.replaceChildren(...r.results.map((x) => h('div', { class: 'conv', onclick: () => (location.hash = '#/thread/' + x.thread_id) }, h('div', { class: 't' }, h('div', { class: 'nm' }, x.conversation_with || 'conversation', h('span', { class: 'right muted small' }, ago(x.at))), h('div', { class: 'pv' }, x.untrusted_snippet)))), h('div', { class: 'small' }, h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); search.value = ''; loadList(); } }, 'Clear search'))); } catch (ex) { fail(ex); }
+    try { const r = await api('GET', '/api/chat/search?q=' + encodeURIComponent(search.value.trim())); listEl.replaceChildren(...r.results.map((x) => h('div', { class: 'conv', onclick: () => (location.hash = x.topic ? topicHref(x.topic) : '#/thread/' + x.thread_id) }, h('div', { class: 't' }, h('div', { class: 'nm' }, x.conversation_with || 'conversation', h('span', { class: 'right muted small' }, ago(x.at))), h('div', { class: 'pv' }, x.untrusted_snippet)))), h('div', { class: 'small' }, h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); search.value = ''; loadList(); } }, 'Clear search'))); } catch (ex) { fail(ex); }
   });
   if (handle || threadId) await Promise.all([loadList(), openConversation(paneEl, { handle, threadId })]);
   else await loadList();
@@ -391,7 +392,7 @@ function bubble(m, meHandle) {
     c.answers && c.answers.length ? h('ul', {}, c.answers.map((a) => h('li', {}, a.item_id + ': ' + (a.text || a.status)))) : null,
     h('div', { class: 'meta' }, m.intent && m.intent !== 'info' ? h('span', { class: 'badge' }, m.intent) : null, h('span', { title: when(m.at || m.created_at) }, new Date(m.at || m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })), mine ? tick(m.status) : null));
 }
-async function openConversation(pane, { handle, threadId }) {
+async function openConversation(pane, { handle, threadId, bare }) {
   const meHandle = S.session.agent.handle;
   let data, title, sub, threadForSend = threadId, contactStatus = 'none';
   if (handle) { data = await api('GET', '/api/chat/with/' + encodeURIComponent(handle)); title = data.name || handle; sub = ['@' + handle, data.verified_domain ? h('span', { class: 'badge ok', title: 'They proved that they control this domain' }, '✓ ' + data.verified_domain) : null]; threadForSend = data.thread_id; contactStatus = data.contact_status; }
@@ -409,13 +410,13 @@ async function openConversation(pane, { handle, threadId }) {
     try {
       await api('POST', '/api/chat/send', { ...(threadForSend ? { thread_id: threadForSend } : { to: [handle] }), body, emergency_reason: emergency || undefined, idempotency_key: 'w' + Date.now() + Math.random().toString(36).slice(2, 8) });
       ta.value = ''; emergency = null;
-      await openConversation(pane, { handle, threadId });
+      await openConversation(pane, { handle, threadId, bare });
     } catch (e) { if (e.code === 'connection_required' && handle) connectWith(handle); else fail(e); } finally { ta.disabled = false; ta.focus(); }
   };
   ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
   const blocked = contactStatus === 'blocked';
   pane.replaceChildren(
-    h('header', { class: 'pane-head' }, h('a', { class: 'btn small quiet back', href: '#/chats', 'aria-label': 'Back' }, icon('back', 16)), h('div', { class: 'av' }, initials(title)), h('div', { class: 'grow' }, h('div', {}, h('b', {}, title)), h('div', { class: 'muted small row' }, sub)),
+    bare ? '' : h('header', { class: 'pane-head' }, h('a', { class: 'btn small quiet back', href: '#/chats', 'aria-label': 'Back' }, icon('back', 16)), h('div', { class: 'av' }, initials(title)), h('div', { class: 'grow' }, h('div', {}, h('b', {}, title)), h('div', { class: 'muted small row' }, sub)),
       threadForSend ? h('button', { class: 'btn small', title: 'Remind me about this conversation', onclick: () => remindMe(threadForSend) }, 'Remind me') : null,
       threadId ? h('button', { class: 'btn small', onclick: () => newRound(threadId) }, 'Sealed round') : null,
       handle && contactStatus !== 'allowed' && !blocked ? h('button', { class: 'btn small', onclick: async () => { try { await api('PUT', '/api/contacts/' + encodeURIComponent(handle), { status: 'allowed' }); toast('Approved. Your agent may now answer them.'); openConversation(pane, { handle }); } catch (e) { fail(e); } } }, 'Approve') : null,
@@ -424,7 +425,7 @@ async function openConversation(pane, { handle, threadId }) {
         try { await api('PUT', '/api/chat/block/' + encodeURIComponent(handle), { blocked: !blocked }); toast(blocked ? 'Unblocked.' : 'Blocked. They cannot reach you any more.'); openConversation(pane, { handle }); } catch (e) { fail(e); }
       } }, blocked ? 'Unblock' : 'Block') : null),
     msgs,
-    blocked ? h('div', { class: 'composer' }, h('div', { class: 'muted grow' }, 'You blocked this sender.')) : h('div', { class: 'composer' }, emBtn, ta, h('button', { class: 'btn primary', onclick: send, 'aria-label': 'Send' }, icon('send', 16))));
+    blocked ? h('div', { class: 'composer' }, h('div', { class: 'muted grow' }, 'You blocked this sender.')) : h('div', { class: 'composer' }, bare ? null : emBtn, ta, h('button', { class: 'btn primary', onclick: send, 'aria-label': 'Send' }, icon('send', 16))));
   msgs.scrollTop = msgs.scrollHeight;
   // Tell the server what the person has actually had on screen, once per message.
   const fresh = data.messages.filter((m) => m.from !== 'me' && m.sender !== meHandle && !S.seen.has(m.id)).map((m) => m.id);
@@ -437,7 +438,7 @@ function newChat() {
   modal('New conversation', h('div', {}, field('To', to, '(several = a group)'), sugg, field('Subject', subj), field('Message', body)), (close) => h('button', { class: 'btn primary', onclick: async () => {
     const list = to.value.split(',').map((x) => x.trim().replace(/^@/, '')).filter(Boolean);
     if (!list.length || !body.value.trim()) return toast('Add a recipient and a message.', 'warn');
-    try { const r = await api('POST', '/api/chat/send', { to: list, subject: subj.value || undefined, body: body.value.trim() }); close(); location.hash = list.length === 1 ? '#/chats/' + encodeURIComponent(list[0]) : '#/thread/' + r.message.thread_id; } catch (e) { if (e.code === 'connection_required') { const m = /@([^ ]+)/.exec(e.message); close(); connectWith(m ? m[1] : list[0]); } else fail(e); }
+    try { const r = await api('POST', '/api/chat/send', { to: list, subject: subj.value || undefined, body: body.value.trim() }); close(); location.hash = list.length === 1 ? list[0].includes('_') ? '#/thread/' + r.message.thread_id : '#/chats/' + encodeURIComponent(list[0]) : '#/thread/' + r.message.thread_id; } catch (e) { if (e.code === 'connection_required') { const m = /@([^ ]+)/.exec(e.message); close(); connectWith(m ? m[1] : list[0]); } else fail(e); }
   } }, 'Send'));
 }
 

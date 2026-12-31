@@ -59,7 +59,7 @@ export async function parsePaste(db: D1Database, me: Me, raw: unknown): Promise<
     const reply = /^reply to\s+#?(\d{1,15})$/i.exec(b.head), fresh = /^message to\s+@?([a-z0-9][a-z0-9._-]{0,63})$/i.exec(b.head);
     if (!body) drafts.push({ kind: 'problem', what: `"${b.head.slice(0, 80)}" is empty`, body: '' });
     else if (reply) {
-      const m = await db.prepare(`select m.id, p.handle, t.subject from messages m join threads t on t.id = m.thread_id join thread_participants tp on tp.thread_id = m.thread_id and tp.participant_id = ?2 join participants p on p.id = m.sender_id where m.id = ?1 and m.sender_id <> ?2`).bind(Number(reply[1]), me.id).first<{ id: number; handle: string; subject: string }>();
+      const m = await db.prepare(`select m.id, p.handle, t.subject from messages m join threads t on t.id = m.thread_id join thread_participants tp on tp.thread_id = m.thread_id and tp.participant_id = ?2 join participants p on p.id = m.sender_id where m.id = ?1 and m.id > tp.since_id and m.sender_id <> ?2`).bind(Number(reply[1]), me.id).first<{ id: number; handle: string; subject: string }>();
       drafts.push(m ? { kind: 'reply', message_id: Number(m.id), to: m.handle, about: m.subject, body } : { kind: 'problem', what: `there is no message ${reply[1]} to you`, body });
     } else if (fresh) { const [first, ...rest] = body.split('\n'); const more = rest.join('\n').trim(); drafts.push({ kind: 'new', to: fresh[1]!.toLowerCase(), subject: first!.replace(/^subject:\s*/i, '').slice(0, 200), body: more || first! }); }
     else drafts.push({ kind: 'problem', what: `could not understand "${b.head.slice(0, 80)}"`, body });

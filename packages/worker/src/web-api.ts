@@ -17,6 +17,7 @@ import { Policy, defaultPolicy, loadPolicy, savePolicy } from './policy.js';
 import { advise } from './advice.js';
 import { assertCap, assertSeat, capLimit, insertCapped, planOf } from './plans.js';
 import { MAX_DESTINATIONS, TopicInput, deleteTopic, loadDestinations, loadTopics, upsertTopic } from './routing.js';
+import { splitAddress } from './topics.js';
 import { screenText } from './screen.js';
 import { loadBrand, loadSecurity } from './settings.js';
 import { loadPresence, parsePresence } from './presence.js';
@@ -84,6 +85,9 @@ export async function createAccount(c: AppCtx, raw: any): Promise<{ accountId: s
   // A form cannot prove who owns an address. Once the first administrator exists, the others must arrive with a proven email.
   if (!social && (await claimsAdminEmail(db, c.env, body.email))) throw new HttpError(403, 'prove_email', 'this address needs proof: use Continue with Google or GitHub to create the account');
   if (await db.prepare(`select 1 as x from participants where handle = ?1`).bind(body.username).first()) throw new HttpError(409, 'handle_taken', 'that username is already taken');
+  // "maya_launch" is how the topic "launch" of "maya" is written.
+  const like = splitAddress(body.username);
+  if (like && (await db.prepare(`select 1 as x from participants where handle = ?1`).bind(like.owner).first())) throw new HttpError(409, 'handle_taken', 'that username is already taken');
   await assertSeat(db, c.env);
   const there = await db.prepare(`select id from accounts where email = ?1`).bind(body.email).first<{ id: string }>();
   if (there) {
@@ -256,7 +260,7 @@ webApi.get('/api/overview', async (c) => {
      join thread_participants tp on tp.thread_id = m.thread_id and tp.participant_id = ?1
      left join receipts r on r.message_id = m.id and r.participant_id = ?1
      left join contacts k on k.owner_id = ?1 and k.contact_id = m.sender_id
-     where m.sender_id <> ?1 and coalesce(k.status,'') <> 'blocked' and coalesce(r.state,'') <> 'handled'`,
+     where m.sender_id <> ?1 and m.id > tp.since_id and coalesce(k.status,'') <> 'blocked' and coalesce(r.state,'') <> 'handled'`,
   ).bind(me.id).first<{ n: number }>();
   const lastAgent = await db.prepare(`select at, action from activity where account_id = ?1 and actor = 'agent' order by id desc limit 1`).bind(c.get('accountId')).first();
   const summary = await db.prepare(`select at, body from summaries where account_id = ?1 order by id desc limit 1`).bind(c.get('accountId')).first<{ at: string; body: string }>();
@@ -338,10 +342,7 @@ webApi.put('/api/topics/:id', async (c) => {
 });
 webApi.delete('/api/topics/:id', async (c) => {
   const db = c.env.DB;
-  await db.batch([
-    db.prepare(`update message_routes set topic_id = null where topic_id = ?1 and exists (select 1 from topics where id = ?1 and account_id = ?2)`).bind(c.req.param('id'), c.get('accountId')),
-    db.prepare(`delete from topics where id = ?1 and account_id = ?2`).bind(c.req.param('id'), c.get('accountId')),
-  ]);
+  await deleteTopic(db, c.get('accountId'), c.req.param('id'));
   await logActivity(db, c.get('accountId'), 'master', 'topic_deleted', { id: c.req.param('id') });
   return c.json({ ok: true });
 });

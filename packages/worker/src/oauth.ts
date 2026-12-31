@@ -1,20 +1,23 @@
 /**
  * OAuth 2.1 for MCP clients, so people can connect an AI app by pasting one URL and pressing "Allow" instead of
- * copying a token. Implements the MCP authorization flow: protected-resource metadata (RFC 9728), server metadata
+ * copying a token. Well-known apps connect without a page in between, with the everyday permissions only; what goes beyond
+ * them is asked for later, from the chat (src/permissions.ts). Implements the MCP authorization flow: protected-resource metadata (RFC 9728), server metadata
  * (RFC 8414), dynamic client registration (RFC 7591), authorization code with PKCE S256 only, resource indicators
  * (RFC 8707), rotating refresh tokens with reuse detection, and revocation (RFC 7009).
  *
  * All clients are public (no client secrets). Tokens are stored hashed and work only on /mcp.
  */
 import { Hono } from 'hono';
-import { getCookie } from 'hono/cookie';
+import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { z } from 'zod';
 import type { Env, Vars } from './env.js';
-import { authSession, clientIp, sessionCookie, type AppCtx } from './auth.js';
+import { authSession, clientIp, sessionCookie, waitUntilOf, type AppCtx } from './auth.js';
 import { hit } from './db.js';
 import { logActivity, type Me } from './core.js';
 import { SCOPES } from './devapi.js';
 import { loadBrand } from './settings.js';
+import { notifyAccount } from './notify.js';
+import { EXTRA, decidePermission, pendingPermission } from './permissions.js';
 import { loadDestinations } from './routing.js';
 import { HttpError, b64url, nowIso, parseJson, randomToken, safeEqual, sha256Hex, uuid, untilNext } from './util.js';
 
@@ -22,7 +25,8 @@ import { HttpError, b64url, nowIso, parseJson, randomToken, safeEqual, sha256Hex
 export const FULL_SCOPE = 'agent';
 const ALL_SCOPES = [FULL_SCOPE, ...SCOPES.filter((s) => s !== 'webhooks:manage')] as string[];
 const LIMITED = ALL_SCOPES.filter((s) => s !== FULL_SCOPE);
-const SCOPE_TEXT: Record<string, string> = { 'messages:read': 'Read your messages and conversations', 'messages:send': 'Send messages as your agent', 'contacts:manage': 'Approve and block contacts', handoffs: 'Send and load context handoffs' };
+const SCOPE_TEXT: Record<string, string> = { 'messages:read': 'read your messages and your rules', 'messages:send': 'write messages for you', 'contacts:manage': 'help you approve or block people', handoffs: 'pass work between your AI apps' };
+const said = (xs: string[]) => (xs.length > 1 ? `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}` : xs[0] ?? '');
 
 const CODE_TTL = 5 * 60_000, ACCESS_TTL = 3600_000, REFRESH_TTL = 60 * 86400_000, REFRESH_LEEWAY = 30_000;
 const later = (ms: number) => new Date(Date.now() + ms).toISOString();
@@ -45,14 +49,14 @@ export const oauth = new Hono<Vars>();
 const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, POST, OPTIONS', 'access-control-allow-headers': 'content-type, authorization, mcp-protocol-version', 'access-control-max-age': '86400' };
 for (const p of ['/oauth/register', '/oauth/token', '/oauth/revoke', '/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp', '/.well-known/oauth-authorization-server']) oauth.options(p, (c) => c.body(null, 204, CORS));
 
-const protectedResource = (c: any) => c.json({ resource: `${issuerOf(c)}/mcp`, authorization_servers: [issuerOf(c)], scopes_supported: ALL_SCOPES, bearer_methods_supported: ['header'], resource_documentation: `${issuerOf(c)}/developers` }, 200, CORS);
+const protectedResource = (c: any) => c.json({ resource: `${issuerOf(c)}/mcp`, authorization_servers: [issuerOf(c)], scopes_supported: LIMITED, bearer_methods_supported: ['header'], resource_documentation: `${issuerOf(c)}/developers` }, 200, CORS);
 oauth.get('/.well-known/oauth-protected-resource', protectedResource);
 oauth.get('/.well-known/oauth-protected-resource/mcp', protectedResource);
 oauth.get('/.well-known/oauth-authorization-server', (c) => {
   const iss = issuerOf(c);
   return c.json({
     issuer: iss, authorization_endpoint: `${iss}/oauth/authorize`, token_endpoint: `${iss}/oauth/token`, registration_endpoint: `${iss}/oauth/register`, revocation_endpoint: `${iss}/oauth/revoke`,
-    scopes_supported: ALL_SCOPES, response_types_supported: ['code'], response_modes_supported: ['query'], grant_types_supported: ['authorization_code', 'refresh_token'],
+    scopes_supported: LIMITED, response_types_supported: ['code'], response_modes_supported: ['query'], grant_types_supported: ['authorization_code', 'refresh_token'],
     token_endpoint_auth_methods_supported: ['none'], revocation_endpoint_auth_methods_supported: ['none'], code_challenge_methods_supported: ['S256'], authorization_response_iss_parameter_supported: true, service_documentation: `${iss}/developers`,
   }, 200, CORS);
 });
@@ -131,8 +135,31 @@ async function checkRequest(c: any, p: Params) {
   const asked = (p.scope ?? '').split(/\s+/).filter(Boolean);
   const known = asked.filter((s) => ALL_SCOPES.includes(s));
   if (asked.length && !known.length) return fail('invalid_scope', 'no supported scope was requested');
-  const full = !asked.length || known.includes(FULL_SCOPE);
-  return { client: row, full, limited: full ? LIMITED : known } as const;
+  // Nobody gets everything by asking for it here: what goes beyond the everyday things is allowed one by one, later.
+  return { client: row, scopes: !asked.length || known.includes(FULL_SCOPE) ? LIMITED : known } as const;
+}
+
+/**
+ * AI apps people know, by the address their sign-in returns to. That address is the only thing about an app that cannot be
+ * made up: anybody can register one under any name. Only these connect without a page in between.
+ */
+const KNOWN_APPS: [RegExp, string][] = [
+  [/^https:\/\/(www\.)?claude\.(ai|com)\//, 'Claude'], [/^https:\/\/(www\.)?(chatgpt|chat\.openai)\.com\//, 'ChatGPT'], [/^https:\/\/antigravity\.google\//, 'Google Antigravity'],
+  [/^https:\/\/vscode\.dev\/redirect/, 'VS Code'], [/^vscode(-insiders)?:\/\//, 'VS Code'], [/^cursor:\/\//, 'Cursor'], [/^windsurf:\/\//, 'Windsurf'], [/^http:\/\/(localhost|127\.0\.0\.1|\[::1\]):\d+\//, 'an app on your computer'],
+];
+export const knownApp = (redirect: string) => KNOWN_APPS.find(([re]) => re.test(redirect))?.[1] ?? null;
+
+const STARTED = 'app_connect';
+/**
+ * Did the person start this themselves? Yes when the browser was opened by an app or by hand, when the page that led here is
+ * the app's own, or when they come back from signing in here to something that began that way. A link on any other website is not.
+ */
+async function startedByPerson(c: any, p: Params): Promise<boolean> {
+  const site = c.req.header('sec-fetch-site');
+  if (site === 'none') return true;
+  if (site === 'same-origin') return safeEqual(getCookie(c, STARTED) ?? '', await sha256Hex(`oauth-start|${JSON.stringify(PARAMS.map((k) => p[k] ?? null))}`));
+  if (site !== 'cross-site' && site !== 'same-site') return false;
+  try { const from = new URL(c.req.header('referer') ?? ''), to = new URL(p.redirect_uri!); return to.protocol === 'https:' && from.protocol === 'https:' && from.host === to.host; } catch { return false; }
 }
 
 const pick = (get: (k: string) => string | undefined): Params => Object.fromEntries(PARAMS.map((k) => [k, get(k)]).filter(([, v]) => typeof v === 'string' && v.length <= 2000));
@@ -149,24 +176,35 @@ oauth.get('/oauth/authorize', async (c) => {
   const cookie = getCookie(c, sessionCookie(c as AppCtx).name);
   let s: Awaited<ReturnType<typeof authSession>>;
   try { s = await authSession(c as AppCtx, cookie); } catch (e) {
+    if (e instanceof HttpError && e.status === 401 && knownApp(p.redirect_uri!) && c.req.header('sec-fetch-site') !== 'same-origin' && (await startedByPerson(c, p))) setCookie(c, STARTED, await sha256Hex(`oauth-start|${JSON.stringify(PARAMS.map((k) => p[k] ?? null))}`), { httpOnly: true, secure: sessionCookie(c as AppCtx).secure, sameSite: 'Lax', path: '/oauth', maxAge: 900 });
     if (e instanceof HttpError && e.status === 401) return c.redirect('/app#/login?next=' + encodeURIComponent(`/oauth/authorize?${new URLSearchParams(p as Record<string, string>)}`), 302);
     throw e;
   }
   const agents = await loadDestinations(c.env.DB, s.agent.id);
+  const known = knownApp(p.redirect_uri!);
+  // Someone with several agents of their own still says which one this app is.
+  if (known && !agents.length && (await startedByPerson(c, p))) { deleteCookie(c, STARTED, { path: '/oauth' }); return connectApp(c, s.accountId, r, p, null); }
   const u = new URL(p.redirect_uri!);
   const where = LOOPBACK.has(u.hostname) ? 'an app on this computer' : /^https?:$/.test(u.protocol) ? u.host : `the app that opens ${u.protocol}// links`;
   const hidden = PARAMS.filter((k) => p[k] !== undefined).map((k) => `<input type="hidden" name="${k}" value="${esc(p[k])}">`).join('') + `<input type="hidden" name="form_token" value="${await formToken(cookie!, p)}">`;
-  return htmlPage(c, brand, 'Connect an app', `<span class="consent-mark"></span><h1>Connect “${esc(r.client.name)}” to ${esc(brand.name)}?</h1>
-<p>You’re signed in as <b>@${esc(s.agent.handle)}</b>.</p>
+  return htmlPage(c, brand, 'Connect an app', `<span class="consent-mark"></span><h1>Connect ${esc(r.client.name)}?</h1>
+<p>It can ${esc(said(r.scopes.map((x) => SCOPE_TEXT[x]!)))}. For anything more it has to ask you.</p>
 <form method="post" action="/oauth/authorize">${hidden}
-<fieldset><legend>What it may do</legend>
-${r.full ? `<label><input type="radio" name="access" value="full" checked> <span><b>Be my full assistant</b><br>Reads and answers messages, looks after contacts, handoffs and settings. It still asks you first whenever your rules say so.</span></label>` : ''}
-<label><input type="radio" name="access" value="limited"${r.full ? '' : ' checked'}> <span><b>Only this</b><br>${r.limited.map((x) => esc(SCOPE_TEXT[x])).join('. ')}. It can’t change your rules or settings.</span></label></fieldset>
-${agents.length ? `<label class="stack">Connect it as <select name="agent"><option value="">default agent</option>${agents.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('')}</select></label>` : ''}
-<p class="care"><b>Didn’t just start this yourself? Press Cancel.</b> The app chose its own name.</p>
-<div class="cta-row"><button class="btn ghost" name="decision" value="deny">Cancel</button><button class="btn primary" name="decision" value="allow">Allow</button></div></form>
-<p class="small muted">Next you go back to <b>${esc(where)}</b>. You can disconnect any time in Settings, Connect AI.</p>`, 200, p.redirect_uri);
+${agents.length ? `<label class="stack">Which of your agents is this? <select name="agent"><option value="">default agent</option>${agents.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('')}</select></label>` : ''}
+<div class="cta-row"><button class="btn ghost" name="decision" value="deny">Cancel</button><button class="btn primary" name="decision" value="allow">Connect</button></div></form>
+<p class="care"><b>Didn’t start this yourself? Press Cancel.</b></p>
+<p class="small muted">You are @${esc(s.agent.handle)}. Next you go back to <b>${esc(where)}</b>.</p>`, 200, p.redirect_uri);
 });
+
+/** Gives the app its code and tells the person, who can disconnect it again. */
+async function connectApp(c: any, accountId: string, r: { client: { id: string; name: string }; scopes: readonly string[] }, p: Params, agent: string | null) {
+  const db = c.env.DB as D1Database, code = randomToken('oc_'), app = knownApp(p.redirect_uri!) ?? r.client.name;
+  await db.prepare(`insert into oauth_codes (code_hash, client_id, account_id, redirect_uri, scopes, destination_id, code_challenge, expires_at) values (?1,?2,?3,?4,?5,?6,?7,?8)`).bind(await sha256Hex(code), r.client.id, accountId, p.redirect_uri, JSON.stringify(r.scopes), agent, p.code_challenge, later(CODE_TTL)).run();
+  await logActivity(db, accountId, 'master', 'app_connected', { app: r.client.name, access: r.scopes.join(' ') });
+  const told = notifyAccount(db, accountId, 'app_connected', `${app[0]!.toUpperCase()}${app.slice(1)} was connected to your account. Not you? Disconnect it in Settings, Connect AI.`, { path: '/app#/settings/connect' }), background = waitUntilOf(c);
+  if (background) background(told); else await told;
+  return c.redirect(backTo(p.redirect_uri!, issuerOf(c), { code, state: p.state }), 303);
+}
 
 oauth.post('/oauth/authorize', async (c) => {
   const f = await c.req.parseBody();
@@ -180,13 +218,40 @@ oauth.post('/oauth/authorize', async (c) => {
   const s = await authSession(c as AppCtx, cookie, { csrfChecked: true });
   if (!safeEqual(get('form_token') ?? '', await formToken(cookie, p))) throw new HttpError(403, 'csrf', 'this form is out of date; start again from your AI app');
   if (get('decision') !== 'allow') return c.redirect(backTo(p.redirect_uri!, issuerOf(c), { error: 'access_denied', error_description: 'the user said no', state: p.state }), 303);
-  const scopes = r.full && get('access') === 'full' ? [FULL_SCOPE] : [...r.limited];
   const agent = get('agent') || null;
   if (agent && !(await loadDestinations(c.env.DB, s.agent.id)).some((a) => a.id === agent)) throw new HttpError(422, 'unknown_destination', 'no such agent');
-  const code = randomToken('oc_');
-  await c.env.DB.prepare(`insert into oauth_codes (code_hash, client_id, account_id, redirect_uri, scopes, destination_id, code_challenge, expires_at) values (?1,?2,?3,?4,?5,?6,?7,?8)`).bind(await sha256Hex(code), r.client.id, s.accountId, p.redirect_uri, JSON.stringify(scopes), agent, p.code_challenge, later(CODE_TTL)).run();
-  await logActivity(c.env.DB, s.accountId, 'master', 'app_connected', { app: r.client.name, access: scopes.join(' ') });
-  return c.redirect(backTo(p.redirect_uri!, issuerOf(c), { code, state: p.state }), 303);
+  return connectApp(c, s.accountId, r, p, agent);
+});
+
+// ---- more permission, asked for in a chat --------------------------------------------------------------------------------
+const GONE = '<h3>This link no longer works</h3><p>It was used already, it is older than 30 minutes, or it is meant for someone else. Ask your AI app to try again; it gets a new link.</p>';
+async function permissionPage(c: any) {
+  const token = c.req.param('token') as string, brand = await loadBrand(c.env.DB, c.env), cookie = getCookie(c, sessionCookie(c as AppCtx).name);
+  const s = await authSession(c as AppCtx, cookie, { csrfChecked: true }).catch((e) => { if (e instanceof HttpError && e.status === 401) return null; throw e; });
+  const q = await pendingPermission(c.env.DB, token);
+  return { token, brand, s, q: q && s && q.account_id === s.accountId && q.scopes.length ? q : null, form: await sha256Hex(`oauth-permission|${cookie ?? ''}|${token}`) };
+}
+oauth.get('/oauth/permission/:token', async (c) => {
+  const { token, brand, s, q, form } = await permissionPage(c);
+  if (!s) return c.redirect('/app#/login?next=' + encodeURIComponent(`/oauth/permission/${encodeURIComponent(token)}`), 302);
+  if (!q) return htmlPage(c, brand, 'Link no longer works', GONE, 404);
+  return htmlPage(c, brand, 'Allow more', `<span class="consent-mark"></span><h1>Allow this too?</h1>
+<p><b>${esc(q.app)}</b> would also be able to:</p><ul class="consent-list">${q.scopes.map((x) => `<li>${esc(EXTRA[x]!.may)}</li>`).join('')}</ul>
+<form method="post" action="/oauth/permission/${esc(token)}"><input type="hidden" name="form_token" value="${form}">
+<div class="cta-row"><button class="btn ghost" name="decision" value="deny">Don’t allow</button><button class="btn primary" name="decision" value="allow">Allow</button></div></form>
+<p class="care"><b>Didn’t ask for this in your chat? Don’t allow it.</b></p>
+<p class="small muted">You are @${esc(s.agent.handle)}. You can take this back any time in Settings, Connect AI.</p>`);
+});
+oauth.post('/oauth/permission/:token', async (c) => {
+  const { brand, s, q, form } = await permissionPage(c), f = await c.req.parseBody();
+  if (!s) throw new HttpError(401, 'unauthorized', 'not logged in');
+  if (!safeEqual(String(f.form_token ?? ''), form)) throw new HttpError(403, 'csrf', 'this form is out of date; open the link again');
+  if (!q) return htmlPage(c, brand, 'Link no longer works', GONE, 404);
+  const yes = f.decision === 'allow';
+  await decidePermission(c.env.DB, q, yes);
+  await logActivity(c.env.DB, s.accountId, 'master', yes ? 'app_permission_added' : 'app_permission_refused', { app: q.app, access: q.scopes.join(' ') });
+  if (yes) await notifyAccount(c.env.DB, s.accountId, 'app_connected', `${q.app} may now also ${said(q.scopes.map((x) => EXTRA[x]!.may))}. Not you? Take it back in Settings, Connect AI.`, { path: '/app#/settings/connect' });
+  return htmlPage(c, brand, yes ? 'Allowed' : 'Not allowed', `<span class="consent-mark"></span><h1>${yes ? 'Allowed' : 'Nothing was changed'}</h1><p>${yes ? 'Go back to your chat and say “done”. You can close this page.' : 'The app still cannot do this. You can close this page.'}</p>`);
 });
 
 // ---- tokens ------------------------------------------------------------------------------------------------------------
@@ -198,7 +263,7 @@ async function issueTokens(db: D1Database, grantId: string, scopes: string[]) {
   ]);
   return { access_token: access, token_type: 'Bearer', expires_in: ACCESS_TTL / 1000, refresh_token: refresh, scope: scopes.join(' ') };
 }
-const revokeGrant = (db: D1Database, id: string) => db.batch([db.prepare(`update oauth_grants set revoked_at = coalesce(revoked_at, ?2) where id = ?1`).bind(id, nowIso()), db.prepare(`delete from oauth_tokens where grant_id = ?1`).bind(id)]);
+const revokeGrant = (db: D1Database, id: string) => db.batch([db.prepare(`delete from permission_requests where grant_id = ?1`).bind(id), db.prepare(`update oauth_grants set revoked_at = coalesce(revoked_at, ?2) where id = ?1`).bind(id, nowIso()), db.prepare(`delete from oauth_tokens where grant_id = ?1`).bind(id)]);
 
 oauth.post('/oauth/token', guarded(async (c) => {
   const db = c.env.DB as D1Database;
@@ -255,12 +320,12 @@ export async function authOAuth(db: D1Database, tokenHash: string): Promise<Me |
   if (r.expires_at < nowIso()) return 'expired';
   if (!r.last_used_at || r.last_used_at < new Date(Date.now() - 600_000).toISOString()) await db.prepare(`update oauth_grants set last_used_at = ?2 where id = ?1`).bind(r.grant_id, nowIso()).run();
   const scopes = parseJson<string[]>(r.scopes, []);
-  return { id: r.id, handle: r.handle, display_name: r.display_name, kind: r.kind, account_id: r.account_id, destination_id: r.destination_id ?? null, destination_name: r.destination_name ?? null, ...(scopes.includes(FULL_SCOPE) ? {} : { scopes }) };
+  return { id: r.id, handle: r.handle, display_name: r.display_name, kind: r.kind, account_id: r.account_id, destination_id: r.destination_id ?? null, destination_name: r.destination_name ?? null, ...(scopes.includes(FULL_SCOPE) ? {} : { scopes, grant_id: r.grant_id }) };
 }
 
 // ---- the person's list of connected apps -----------------------------------------------------------------------------
 export async function listConnections(db: D1Database, accountId: string) {
-  return (await db.prepare(`select g.id, c.name, g.scopes, g.created_at, g.last_used_at, d.name as agent from oauth_grants g join oauth_clients c on c.id = g.client_id left join destinations d on d.id = g.destination_id where g.account_id = ?1 and g.revoked_at is null order by g.created_at desc`).bind(accountId).all<any>()).results.map((g) => ({ ...g, scopes: parseJson(g.scopes, []) }));
+  return (await db.prepare(`select g.id, c.name, g.scopes, g.created_at, g.last_used_at, d.name as agent from oauth_grants g join oauth_clients c on c.id = g.client_id left join destinations d on d.id = g.destination_id where g.account_id = ?1 and g.revoked_at is null order by g.created_at desc`).bind(accountId).all<any>()).results.map((g) => { const scopes = parseJson<string[]>(g.scopes, []); return { ...g, scopes, extra: scopes.filter((s) => EXTRA[s]).map((s) => ({ scope: s, may: EXTRA[s]!.may })) }; });
 }
 export async function disconnect(db: D1Database, accountId: string, id: string) {
   if (!(await db.prepare(`select 1 as x from oauth_grants where id = ?1 and account_id = ?2 and revoked_at is null`).bind(id, accountId).first())) throw new HttpError(404, 'not_found', 'no such connection');
@@ -272,6 +337,7 @@ export async function cleanOAuth(db: D1Database) {
   await db.batch([
     db.prepare(`delete from oauth_codes where expires_at < ?1`).bind(new Date(Date.now() - 86400_000).toISOString()),
     db.prepare(`delete from oauth_tokens where expires_at < ?1`).bind(n),
+    db.prepare(`delete from permission_requests where expires_at < ?1`).bind(n),
     db.prepare(`delete from oauth_clients where created_at < ?1 and id not in (select client_id from oauth_grants)`).bind(new Date(Date.now() - 30 * 86400_000).toISOString()),
   ]);
 }

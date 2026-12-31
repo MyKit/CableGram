@@ -20,6 +20,7 @@ import { screenText } from './screen.js';
 import { notifyAccount } from './notify.js';
 import { assertCap, capLimit, insertCapped } from './plans.js';
 import type { Me } from './core.js';
+import { closeRooms, type Room } from './topics.js';
 
 export const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,30}$/;
 // A safety stop far above every plan; the plan's own limit is checked separately.
@@ -140,13 +141,23 @@ async function activity(db: D1Database, accountId: string, actor: string, action
 }
 
 /** Called after a message is stored. Never throws. */
-export async function routeIncoming(db: D1Database, msg: Message, senderId: string, send: Send) {
+export async function routeIncoming(db: D1Database, msg: Message, senderId: string, send: Send, room: Room | null = null) {
   try {
+    if (room) return await routeInRoom(db, msg, senderId, room);
     const rcpts = (await db.prepare(`select p.id as pid, p.handle, p.display_name, p.kind, p.account_id from thread_participants tp join participants p on p.id = tp.participant_id where tp.thread_id = ?1 and tp.participant_id <> ?2 and p.account_id is not null`).bind(msg.thread_id, senderId).all<any>()).results;
     for (const r of rcpts) await routeForRecipient(db, msg, senderId, r, send);
   } catch (e) {
     console.error('routing failed', safeError(e));
   }
+}
+
+/** A message in a topic needs no sorting: the owner's goes to that topic's agent, a member's to their own topic that writes there. */
+async function routeInRoom(db: D1Database, msg: Message, senderId: string, room: Room) {
+  await db.prepare(`insert or ignore into message_routes (message_id, participant_id, topic_id, destination_id, state, reason, routed_by, created_at)
+    select ?1, tp.participant_id, t.id, t.destination_id, 'routed', 'written in this topic', 'system', ?5 from thread_participants tp join participants p on p.id = tp.participant_id
+      left join topics t on t.id = case when tp.participant_id = ?4 then ?3 else (select l.topic_id from topic_links l join topics x on x.id = l.topic_id and x.account_id = p.account_id where l.room_id = ?3 order by l.last_at desc limit 1) end
+    where tp.thread_id = ?2 and p.account_id is not null and (tp.participant_id <> ?6 or exists (select 1 from message_topics s where s.message_id = ?1 and s.self = 1))`)
+    .bind(Number(msg.id), msg.thread_id, room.topic_id, room.owner_id, nowIso(), senderId).run();
 }
 
 async function routeForRecipient(db: D1Database, msg: Message, senderId: string, r: { pid: string; handle: string; display_name: string; kind: string; account_id: string }, send: Send) {
@@ -262,6 +273,8 @@ export async function upsertTopic(db: D1Database, accountId: string, participant
   const topics = await loadTopics(db, accountId);
   if (input.destination_id && !(await db.prepare(`select 1 as x from destinations where id = ?1 and participant_id = ?2`).bind(input.destination_id, participantId).first())) throw new HttpError(422, 'unknown_destination', 'that agent does not exist');
   if (topics.some((t) => t.slug === input.slug && t.id !== id)) throw new HttpError(409, 'slug_taken', 'you already have a topic with that slug');
+  // A username like "maya_launch" would be the same as the address of the topic "launch" of "maya".
+  if (await db.prepare(`select 1 as x from participants p join participants o on o.id = ?1 where p.handle = o.handle || '_' || ?2`).bind(participantId, input.slug).first()) throw new HttpError(409, 'slug_taken', 'that topic name is not available; choose another');
   const vals = [input.slug, input.name, input.description, input.visibility, input.destination_id, JSON.stringify(input.keywords), input.auto_reply_enabled ? 1 : 0, input.auto_reply_text, input.close_after_auto_reply ? 1 : 0, input.instructions];
   if (!id) {
     if (topics.length >= MAX_TOPICS) throw new HttpError(422, 'limit', `at most ${MAX_TOPICS} topics`);
@@ -271,13 +284,21 @@ export async function upsertTopic(db: D1Database, accountId: string, participant
   } else {
     const r = await db.prepare(`update topics set slug=?3, name=?4, description=?5, visibility=?6, destination_id=?7, keywords=?8, auto_reply_enabled=?9, auto_reply_text=?10, close_after_auto_reply=?11, instructions=?12 where id = ?1 and account_id = ?2`).bind(id, accountId, ...vals).run();
     if (!r.meta.changes) throw new HttpError(404, 'not_found', 'no such topic');
+    await db.batch([
+      db.prepare(`update topic_rooms set name = ?2, address = (select handle from participants where id = ?3) || '_' || ?4 where topic_id = ?1`).bind(id, input.name, participantId, input.slug),
+      db.prepare(`update threads set subject = ?2 where id = (select thread_id from topic_rooms where topic_id = ?1)`).bind(id, input.name),
+    ]);
   }
   await db.prepare(`insert into topic_ext (topic_id, access, form) values (?1,?2,?3) on conflict (topic_id) do update set access = excluded.access, form = excluded.form`).bind(id, input.access, JSON.stringify(input.form)).run();
   return id;
 }
 
 export async function deleteTopic(db: D1Database, accountId: string, id: string) {
+  const own = await db.prepare(`select p.id from topics t join participants p on p.account_id = t.account_id and p.kind <> 'service' where t.id = ?1 and t.account_id = ?2`).bind(id, accountId).first<{ id: string }>();
+  if (!own) return;
   await db.batch([
+    ...closeRooms(db, own.id, id),
+    db.prepare(`update handoffs set topic_id = null where topic_id = ?1`).bind(id),
     db.prepare(`update message_routes set topic_id = null where topic_id = ?1`).bind(id),
     db.prepare(`delete from topic_ext where topic_id = ?1 and exists (select 1 from topics where id = ?1 and account_id = ?2)`).bind(id, accountId),
     db.prepare(`delete from topics where id = ?1 and account_id = ?2`).bind(id, accountId),

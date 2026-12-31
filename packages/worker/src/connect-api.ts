@@ -11,6 +11,8 @@ import { loadPresence, savePresence } from './presence.js';
 import { loadTopics } from './routing.js';
 import { addDevice, listDevices, pushToDevices, removeDevice, vapid } from './webpush.js';
 import { loadBrand } from './settings.js';
+import { changePeople, listRooms, openTopic, roomDetail, saveRules as saveRoomRules } from './topics.js';
+import { removePermission } from './permissions.js';
 import { HttpError, untilNext } from './util.js';
 
 export const connectApi = new Hono<Vars>();
@@ -27,6 +29,16 @@ const topics = async (c: any) => (await loadTopics(c.env.DB, c.get('accountId'))
 connectApi.get('/api/connection-options', async (c) => c.json({ kinds: KINDS, topics: await topics(c) }));
 connectApi.get('/api/contacts/:handle/rules', async (c) => c.json({ rules: await loadRules(c.env.DB, c.get('me'), c.req.param('handle')), kinds: KINDS, topics: await topics(c) }));
 connectApi.put('/api/contacts/:handle/rules', async (c) => { const rules = await saveRules(c.env.DB, c.get('me'), c.req.param('handle'), await body(c)); await did(c, 'contact_rules_set', { handle: c.req.param('handle') }); return c.json({ rules }); });
+
+// ---- topics as rooms (creating, sorting and deleting them: /api/topics in web-api.ts) ----
+connectApi.get('/api/rooms', async (c) => c.json(await listRooms(c.env.DB, c.get('me'))));
+connectApi.post('/api/rooms', async (c) => c.json(await openTopic(c.env.DB, c.get('me'), z.object({ name: z.string().trim().min(2).max(60), description: z.string().trim().max(300).optional() }).parse(await body(c))), 201));
+connectApi.get('/api/rooms/:address', async (c) => c.json(await roomDetail(c.env.DB, c.get('me'), c.req.param('address'))));
+connectApi.put('/api/rooms/:address/rules', async (c) => { const rules = await saveRoomRules(c.env.DB, c.get('me'), c.req.param('address'), await body(c)); await did(c, 'topic_rules_set', { topic: c.req.param('address') }); return c.json({ rules }); });
+connectApi.post('/api/rooms/:address/people', async (c) => { const b = await body(c), r = await changePeople(c.env.DB, c.get('me'), c.req.param('address'), b); await did(c, 'topic_people', { topic: c.req.param('address'), action: b.action, handles: b.handles }); return c.json(r); });
+
+/** Takes one extra permission away from a connected app. */
+connectApi.delete('/api/connections/:id/permissions/:scope', async (c) => { await removePermission(c.env.DB, c.get('accountId'), c.req.param('id'), c.req.param('scope')); await did(c, 'app_permission_removed', { access: c.req.param('scope') }); return c.json({ ok: true }); });
 
 /** Who can find me and who may write to me. */
 connectApi.get('/api/reach', async (c) => { const p = await loadPresence(c.env.DB, c.get('accountId')); return c.json({ listed: p.directory.listed, who: whoMay(p) }); });

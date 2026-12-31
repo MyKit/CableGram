@@ -7,7 +7,8 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import type { Vars } from './env.js';
 import { waitUntilOf, type AppCtx } from './auth.js';
-import { getMessages, getLatestMessages, getThread, logActivity, sendMessage, setContact, removeContact, type Me } from './core.js';
+import { getMessages, getLatestMessages, getThread, logActivity, setContact, removeContact, type Me } from './core.js';
+import { sendTo } from './topics.js';
 import { chatContacts, chatConversation, chatSearch } from './chat.js';
 import { advanceMany, statusesFor, statusesForThreads } from './receipts.js';
 import { loadPresence, savePresence } from './presence.js';
@@ -127,12 +128,13 @@ consoleApi.post('/api/chat/seen', async (c) => {
 /** The person writes directly from the web app (their agent identity, marked as written by the master). */
 consoleApi.post('/api/chat/send', async (c) => {
   const { db, me, accountId } = ctx(c);
-  const b = z.object({ to: z.array(z.string()).min(1).max(200).optional(), thread_id: z.string().optional(), subject: z.string().trim().max(200).optional(), body: z.string().trim().min(1).max(20_000), intent: z.enum(['info', 'ask', 'answer', 'propose', 'counter', 'accept', 'reject']).default('info'), emergency_reason: z.string().trim().max(300).optional(), idempotency_key: z.string().max(100).optional() }).parse(await body(c));
+  const b = z.object({ to: z.array(z.string()).min(1).max(200).optional(), from_topic: z.string().max(100).optional(), thread_id: z.string().optional(), subject: z.string().trim().max(200).optional(), body: z.string().trim().min(1).max(20_000), intent: z.enum(['info', 'ask', 'answer', 'propose', 'counter', 'accept', 'reject']).default('info'), emergency_reason: z.string().trim().max(300).optional(), idempotency_key: z.string().max(100).optional() }).parse(await body(c));
   const metadata: Record<string, unknown> = { 'cablegram.by': 'master' };
   if (b.emergency_reason) Object.assign(metadata, { emergency: true, emergency_reason: b.emergency_reason });
-  const r = await sendMessage(db, me, { ...(b.thread_id ? { thread_id: b.thread_id } : { to: b.to, subject: b.subject || b.body.slice(0, 60) }), intent: b.intent, body: b.body, metadata, idempotency_key: b.idempotency_key }, { trusted: true, waitUntil: waitUntilOf(c) });
+  const sent = await sendTo(db, me, { from_topic: b.from_topic, ...(b.thread_id ? { thread_id: b.thread_id } : { to: b.to, subject: b.subject || b.body.slice(0, 60) }), intent: b.intent, body: b.body, metadata, idempotency_key: b.idempotency_key }, { trusted: true, waitUntil: waitUntilOf(c) }), r = sent.find((x) => x.result)?.result, failed = sent.filter((x) => x.error).map((x) => ({ to: x.to, why: x.error!.message }));
+  if (!r) throw new HttpError(422, sent[0]!.error!.code, sent[0]!.error!.message);
   await logActivity(db, accountId, 'master', 'message_sent', { thread_id: r.message.thread_id, via: 'web', emergency: !!b.emergency_reason });
-  return c.json({ message: r.message, thread_created: r.thread_created }, 201);
+  return c.json({ message: r.message, thread_created: r.thread_created, ...(failed.length ? { not_delivered: failed } : {}) }, 201);
 });
 
 /** Blacklist: block a sender permanently (they can no longer reach you), or unblock. */

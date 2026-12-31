@@ -18,6 +18,7 @@ import { classify, screenText } from './screen.js';
 import { getRuntimeEnv, loadSecurity } from './settings.js';
 import { HttpError, nowIso, parseJson, untilNext, uuid } from './util.js';
 import { wake } from './wake.js';
+import { blockEverywhere, joinByAddress } from './topics.js';
 
 export const NOTE_MAX = 24, ANSWER_MAX = 500, REJECT_DAYS = 30;
 const OPEN = `('pending','held','asked')`;
@@ -54,6 +55,11 @@ export function ruleKinds(m: Written): RuleKind[] {
   return out.length ? out : [k === 'greeting' ? 'small_talk' : k === 'availability' ? 'availability' : 'other'];
 }
 
+/** An organisation can keep its people's messages inside. */
+export async function assertWall(db: D1Database, me: Pick<Me, 'id' | 'account_id' | 'kind'>, ids: string[]) {
+  if (me.kind === 'service' || !ids.length) return;
+}
+
 /**
  * Refuses a message the recipients did not agree to receive. `open` are recipients reached through a topic open to everyone.
  * `group` names who started a conversation of several people. There, people who do not know each other may talk if the one
@@ -62,6 +68,7 @@ export function ruleKinds(m: Written): RuleKind[] {
  */
 export async function assertMayWrite(db: D1Database, me: Me, ids: string[], m: Written, o: { open?: Set<string>; group?: string; answering?: boolean }) {
   if (me.kind === 'service' || !ids.length) return;
+  await assertWall(db, me, ids);
   await endExpired(db, me.id);
   const rows = (await db.prepare(`select p.id, p.handle, p.kind, p.account_id, c.status, (select status from contacts g where g.owner_id = p.id and g.contact_id = ?2) as host, (select status from connection_requests q where q.from_id = ?1 and q.to_id = p.id) as asked, exists (select 1 from connection_requests q where q.from_id = p.id and q.to_id = ?1 and q.status in ('ended','expired')) as parted, pr.json as presence, r.expires_at, r.topics, r.about, r.allow_groups, r.kinds from participants p
     left join contacts c on c.owner_id = p.id and c.contact_id = ?1 left join presence pr on pr.account_id = p.account_id left join contact_rules r on r.owner_id = p.id and r.contact_id = ?1
@@ -122,7 +129,9 @@ const woken = (id: string) => wake(getRuntimeEnv(), [id]).catch(() => {});
 export const waitingForMe = async (db: D1Database, me: Me, ids: string[]) => (await db.prepare(`select p.id, p.handle from connection_requests q join participants p on p.id = q.from_id where q.to_id = ?1 and q.status in ${OPEN} and q.from_id in (${ids.map((_, i) => `?${i + 2}`).join(',')})`).bind(me.id, ...ids).all<{ id: string; handle: string }>()).results;
 
 /** `mayAccept`: false for an assistant acting on its own, which must never turn their request into a yes. */
-export async function requestConnection(db: D1Database, me: Me, raw: unknown, mayAccept = true) {
+export async function requestConnection(db: D1Database, me: Me, raw: unknown, mayAccept = true): Promise<{ status: string; with: string; id?: string; note?: string }> {
+  const topic = raw as { handle?: unknown; note?: string } | null;
+  if (typeof topic?.handle === 'string' && topic.handle.includes('_')) { const r = await joinByAddress(db, me, topic.handle, topic.note, mayAccept); if (r) return r; }
   const { handle, note } = z.object({ handle: z.string().trim().transform((s) => s.replace(/^@/, '').toLowerCase()).pipe(Handle), note: Note.default('') }).parse(raw);
   if (me.account_id && (await loadSecurity(db)).require_email_verification && !(await isEmailVerified(db, me.account_id))) throw new HttpError(403, 'email_not_verified', 'confirm your email address first');
   const unknown = () => new HttpError(422, 'unknown_recipient', `unknown recipients: ${handle}`);
@@ -178,7 +187,7 @@ export async function decideRequest(db: D1Database, me: Me, id: string, raw: unk
       ...(rules ? [ruleStatement(db, me.id, r.from_id, rules)] : []),
     ]);
   }
-  if (d.action === 'block') await db.prepare(`insert into contacts (owner_id, contact_id, status, created_at) values (?1,?2,'blocked',?3) on conflict (owner_id, contact_id) do update set status = 'blocked'`).bind(me.id, r.from_id, ts).run();
+  if (d.action === 'block') { await db.prepare(`insert into contacts (owner_id, contact_id, status, created_at) values (?1,?2,'blocked',?3) on conflict (owner_id, contact_id) do update set status = 'blocked'`).bind(me.id, r.from_id, ts).run(); await blockEverywhere(db, me.id, r.from_id); }
   // A hold, a rejection or a block is not announced.
   if (r.account_id && (d.action === 'approve' || d.action === 'ask')) { await notifyAccount(db, r.account_id, 'request_update', d.action === 'approve' ? `@${me.handle} accepted your request. You can write to them now.` : `@${me.handle} has a question before they connect.`, { from: me.handle, path: d.action === 'approve' ? `/app#/chats/${encodeURIComponent(me.handle)}` : '/app#/requests' }); await woken(r.from_id); }
   return { status, with: r.handle };

@@ -115,6 +115,24 @@ export const MIGRATIONS: Migration[] = [
       `create table if not exists suspensions (account_id text primary key, at text not null, by_email text not null)`,
     ],
   },
+  {
+    // Topics as shared rooms (src/topics.ts) and extra permissions asked for in a chat (src/permissions.ts).
+    version: 19, name: 'topic_rooms', sql: [
+      `create table if not exists topic_rooms (topic_id text primary key, owner_id text not null, thread_id text unique, address text not null, name text not null, settings text not null default '{}', closed_at text, created_at text not null)`,
+      `create index if not exists topic_rooms_owner on topic_rooms (owner_id)`,
+      `create table if not exists topic_members (topic_id text not null, participant_id text not null, status text not null, note text not null default '', created_at text not null, decided_at text, primary key (topic_id, participant_id))`,
+      `create index if not exists topic_members_person on topic_members (participant_id, status)`,
+      // Which of my topics write to which rooms, and which of my topics a message came from. Private to the sender.
+      `create table if not exists topic_links (topic_id text not null, room_id text not null, last_at text not null, primary key (topic_id, room_id))`,
+      `create index if not exists topic_links_room on topic_links (room_id)`,
+      `create table if not exists message_topics (message_id integer primary key, from_topic_id text not null, self integer not null default 0)`,
+      // Someone who joins a room later sees only what was written after that.
+      `alter table thread_participants add column since_id integer not null default 0`,
+      `alter table handoffs add column topic_id text`,
+      `create table if not exists permission_requests (token_hash text primary key, grant_id text not null, account_id text not null, scopes text not null, created_at text not null, expires_at text not null, decided_at text)`,
+      `create index if not exists permission_requests_account on permission_requests (account_id)`,
+    ],
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

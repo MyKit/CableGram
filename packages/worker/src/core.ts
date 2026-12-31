@@ -14,6 +14,7 @@ import { emit } from './devapi.js';
 import { notifyAccount } from './notify.js';
 import { isEmailVerified } from './account.js';
 import { assertMayWrite, contactDecided, endExpired, waitingForMe, endConnection } from './connections.js';
+import { assertRoomPost, blockEverywhere, fromTopicStatements, resolveAddressed, roomOfThread, rulesOf, type RoomRules } from './topics.js';
 
 export interface Me {
   id: string;
@@ -29,6 +30,8 @@ export interface Me {
   /** Set when the caller authenticated with a scoped API key. */
   scopes?: string[];
   key_id?: string;
+  /** Set when an AI app is connected through sign-in: such a connection can ask for more permission. */
+  grant_id?: string;
 }
 
 const MSG_COLS = `m.id, m.thread_id, m.seq, p.handle as sender, m.intent, m.body, m.items, m.answers, m.deadline, m.in_reply_to, m.metadata, m.created_at, m.prev_hash, m.hash`;
@@ -71,6 +74,7 @@ async function findDirectThread(db: D1Database, a: string, b: string): Promise<s
        join threads t on t.id = pa.thread_id and t.status = 'open'
      where pa.participant_id = ?1
        and (select count(*) from thread_participants c where c.thread_id = pa.thread_id) = 2
+       and not exists (select 1 from topic_rooms r where r.thread_id = pa.thread_id)
      order by t.updated_at desc limit 1`,
   ).bind(a, b).first<{ id: string }>();
   return r?.id ?? null;
@@ -84,7 +88,7 @@ async function checkUnsolicited(db: D1Database, senderId: string, recipientIds: 
   const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
   const strangers = recipientIds.filter((id) => !known.some((k) => k.owner_id === id));
   if (strangers.length === 0) return;
-  const sent = (await db.prepare(`select tp.participant_id as id, count(*) as n from messages m join thread_participants tp on tp.thread_id = m.thread_id where m.sender_id = ?1 and m.created_at > ?2 and tp.participant_id in (${placeholders(strangers.length, 3)}) group by tp.participant_id`).bind(senderId, since, ...strangers).all<{ id: string; n: number }>()).results;
+  const sent = (await db.prepare(`select tp.participant_id as id, count(*) as n from messages m join thread_participants tp on tp.thread_id = m.thread_id where m.sender_id = ?1 and m.created_at > ?2 and m.thread_id not in (select thread_id from topic_rooms where thread_id is not null) and tp.participant_id in (${placeholders(strangers.length, 3)}) group by tp.participant_id`).bind(senderId, since, ...strangers).all<{ id: string; n: number }>()).results;
   for (const s of sent) {
     if (Number(s.n) >= (openIds.has(s.id) ? OPEN_TOPIC_DAILY : max)) throw tooMany();
   }
@@ -122,8 +126,8 @@ async function replay(db: D1Database, me: Me, prior: any, input: ReturnType<type
   return { message, thread_created: false, duplicate: true };
 }
 
-export async function sendMessage(db: D1Database, me: Me, rawInput: unknown, opts: { maxUnsolicitedPerDay?: number; waitUntil?: (p: Promise<unknown>) => void; /** Server-originated message (bookings): skips the stranger limit, routing and generic notifications. */ system?: boolean; /** The person said yes to this message, so it may also accept a waiting request. */ approved?: boolean; /** The metadata was built by the server, so it may carry the server's own markers. */ trusted?: boolean } = {}): Promise<SendResult> {
-  const input = SendMessage.parse(rawInput);
+export async function sendMessage(db: D1Database, me: Me, rawInput: unknown, opts: { maxUnsolicitedPerDay?: number; waitUntil?: (p: Promise<unknown>) => void; /** Server-originated message (bookings): skips the stranger limit, routing and generic notifications. */ system?: boolean; /** The person said yes to this message, so it may also accept a waiting request. */ approved?: boolean; /** The metadata was built by the server, so it may carry the server's own markers. */ trusted?: boolean; /** The id of my own topic this is written from. */ fromTopic?: string } = {}): Promise<SendResult> {
+  const input = SendMessage.parse(await resolveAddressed(db, me, rawInput));
   // "cablegram.*" marks what the server itself knows (a booking, a promise, written by the person). Nobody else may set it.
   if (!opts.system && !opts.trusted) input.metadata = Object.fromEntries(Object.entries(input.metadata).filter(([k]) => !/^(cablegram|parley)\./i.test(k)));
   const original = { subject: input.subject, metaSubject: input.metadata.subject }; // sendMessageInner may rewrite the subject
@@ -150,12 +154,13 @@ export async function sendMessage(db: D1Database, me: Me, rawInput: unknown, opt
   }
 }
 
-async function sendMessageInner(db: D1Database, me: Me, input: ReturnType<typeof SendMessage.parse>, opts: { maxUnsolicitedPerDay?: number; waitUntil?: (p: Promise<unknown>) => void; system?: boolean; approved?: boolean }, original: Original): Promise<SendResult> {
+async function sendMessageInner(db: D1Database, me: Me, input: ReturnType<typeof SendMessage.parse>, opts: { maxUnsolicitedPerDay?: number; waitUntil?: (p: Promise<unknown>) => void; system?: boolean; approved?: boolean; fromTopic?: string }, original: Original): Promise<SendResult> {
   const maxUnsolicited = opts.maxUnsolicitedPerDay ?? 3;
   const deadline = input.deadline ? new Date(input.deadline).toISOString() : null;
   const ATTEMPTS = 10;
   for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
     let threadId = input.thread_id;
+    const room = threadId ? await roomOfThread(db, threadId) : null;
     let created = false;
     let accepted: string[] = [];
     let reused = false;
@@ -168,16 +173,22 @@ async function sendMessageInner(db: D1Database, me: Me, input: ReturnType<typeof
       if (!t) throw new HttpError(404, 'not_found', 'thread not found');
       await assertMember(db, threadId, me.id);
       if (t.status !== 'open') throw new HttpError(409, 'thread_closed', `thread is ${t.status}`);
+      if (room && input.intent === 'cancel') throw new HttpError(422, 'invalid_intent', 'a topic is not cancelled by a message; delete it under Topics');
       if (input.intent === 'cancel' && t.created_by !== me.id) throw new HttpError(403, 'forbidden', 'only the thread creator can cancel');
       const others = (await db.prepare(`select participant_id from thread_participants where thread_id = ?1 and participant_id <> ?2`).bind(threadId, me.id).all<{ participant_id: string }>()).results.map((r) => r.participant_id);
+      // A topic has its own rules. A member who blocked the sender does not see the message; the others do.
+      if (room) {
+        if (!opts.system) await assertRoomPost(db, me, room, others, input, opts.fromTopic);
+        if (input.subject) input.metadata = { ...input.metadata, subject: input.subject };
+      }
       // A participant who blocked the sender must never receive from them again, in any thread.
-      if (!opts.system && others.length) {
+      if (!room && !opts.system && others.length) {
         const blk = await db.prepare(`select 1 as x from contacts where contact_id = ?1 and status = 'blocked' and owner_id in (${placeholders(others.length, 2)}) limit 1`).bind(me.id, ...others).first();
         if (blk) throw new HttpError(403, 'cannot_send', 'you cannot send to this conversation');
       }
-      openIds = await resolveTopicForSend(db, me.id, others, input.topic, input.fields);
-      if (!opts.system) await assertMayWrite(db, me, others, input, { open: openIds, group: others.length > 1 ? t.created_by : undefined });
-      if (!opts.system) await checkUnsolicited(db, me.id, others, maxUnsolicited, openIds, attempt === 0);
+      if (!room) openIds = await resolveTopicForSend(db, me.id, others, input.topic, input.fields);
+      if (!room && !opts.system) await assertMayWrite(db, me, others, input, { open: openIds, group: others.length > 1 ? t.created_by : undefined });
+      if (!room && !opts.system) await checkUnsolicited(db, me.id, others, maxUnsolicited, openIds, attempt === 0);
     } else {
       const handles = [...new Set(input.to!)].filter((h) => h !== me.handle);
       if (handles.length === 0) throw new HttpError(422, 'invalid_recipients', 'no recipients other than yourself');
@@ -235,6 +246,7 @@ async function sendMessageInner(db: D1Database, me: Me, input: ReturnType<typeof
 
     const emergency = input.metadata?.emergency === true;
     if (emergency) {
+      if (room) throw new HttpError(422, 'invalid', 'emergencies go to a person, not to a topic');
       if (opts.system) throw new HttpError(422, 'invalid', 'system messages cannot be emergencies');
       if (typeof input.metadata.emergency_reason !== 'string' || input.metadata.emergency_reason.trim().length < 5) throw new HttpError(422, 'emergency_reason_required', 'say why this is an emergency (metadata.emergency_reason)');
       const rec = (await db.prepare(`select p.id, p.account_id from thread_participants tp join participants p on p.id = tp.participant_id where tp.thread_id = ?1 and tp.participant_id <> ?2`).bind(threadId, me.id).all<{ id: string; account_id: string | null }>()).results;
@@ -250,7 +262,7 @@ async function sendMessageInner(db: D1Database, me: Me, input: ReturnType<typeof
       thread_id: threadId!, seq, sender: me.handle, intent: input.intent, body: input.body, items: input.items, answers: input.answers,
       deadline, in_reply_to: input.in_reply_to ?? null, metadata: input.metadata,
     });
-    const newStatus = ({ accept: 'agreed', reject: 'rejected', cancel: 'cancelled' } as Record<string, string>)[input.intent] ?? null;
+    const newStatus = room ? null : ({ accept: 'agreed', reject: 'rejected', cancel: 'cancelled' } as Record<string, string>)[input.intent] ?? null;
 
     try {
       const res = await db.batch([
@@ -258,6 +270,7 @@ async function sendMessageInner(db: D1Database, me: Me, input: ReturnType<typeof
         db.prepare(`insert into messages (thread_id, seq, sender_id, intent, body, items, answers, deadline, in_reply_to, metadata, idempotency_key, prev_hash, hash, created_at) values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)`)
           .bind(threadId, seq, me.id, input.intent, input.body, JSON.stringify(input.items), JSON.stringify(input.answers), deadline, input.in_reply_to ? Number(input.in_reply_to) : null, JSON.stringify(input.metadata), input.idempotency_key ?? null, prevHash, hash, ts),
         db.prepare(`update threads set updated_at = ?2, status = coalesce(?3, status) where id = ?1`).bind(threadId, ts, newStatus),
+        ...(opts.fromTopic ? fromTopicStatements(db, threadId!, seq, opts.fromTopic, room, me) : []),
       ]);
       for (const a of accepted) await contactDecided(db, me.id, a, 'allowed');
       const id = res[setup.length]!.meta.last_row_id;
@@ -265,12 +278,12 @@ async function sendMessageInner(db: D1Database, me: Me, input: ReturnType<typeof
       const message = toMessage(row);
       if (me.platform) await db.prepare(`insert or ignore into message_via (message_id, platform, version) values (?1,?2,?3)`).bind(Number(message.id), me.platform.name, me.platform.version).run();
       if (!opts.system) {
-        await routeIncoming(db, message, me.id, (m, i) => sendMessage(db, m, i, { trusted: true }));
+        await routeIncoming(db, message, me.id, (m, i) => sendMessage(db, m, i, { trusted: true }), room);
       }
       const subj = await db.prepare(`select subject from threads where id = ?1`).bind(threadId).first<{ subject: string }>();
-      const alert = opts.system ? Promise.resolve() : notifyRecipients(db, { id: message.id, thread_id: message.thread_id, sender_id: me.id, sender: me.handle, intent: message.intent, subject: subj?.subject ?? '', body: message.body, hasItems: message.items.length > 0 });
-      const after = opts.system ? Promise.resolve() : afterSend(db, me, message, emergency);
-      const woken = db.prepare(`select participant_id as id from thread_participants where thread_id = ?1 and participant_id <> ?2`).bind(threadId, me.id).all<{ id: string }>().then((r) => wake(getRuntimeEnv(), r.results.map((x) => x.id))).catch((e) => console.error('wake failed', safeError(e)));
+      const alert = opts.system ? Promise.resolve() : notifyRecipients(db, { id: message.id, thread_id: message.thread_id, sender_id: me.id, sender: me.handle, intent: message.intent, subject: subj?.subject ?? '', body: message.body, hasItems: message.items.length > 0, topic: room?.address });
+      const after = opts.system ? Promise.resolve() : afterSend(db, me, message, emergency, !!room);
+      const woken = db.prepare(`select participant_id as id from thread_participants where thread_id = ?1 and (participant_id <> ?2 or exists (select 1 from message_topics s where s.message_id = ${Number(message.id)} and s.self = 1))`).bind(threadId, me.id).all<{ id: string }>().then((r) => wake(getRuntimeEnv(), r.results.map((x) => x.id))).catch((e) => console.error('wake failed', safeError(e)));
       if (opts.waitUntil) opts.waitUntil(woken); else await woken;
       if (opts.waitUntil) { opts.waitUntil(alert); opts.waitUntil(after); }
       else { await alert; await after; }
@@ -299,9 +312,11 @@ export interface InboxParams {
   pending?: boolean;
   /** Dashboard view: every pending message regardless of routing, and no routing claims. */
   all?: boolean;
+  /** Only what belongs to this topic of mine: its own room, the rooms it writes to, and messages sorted into it. Goes past the split between agents. */
+  topic_id?: string;
 }
 
-export type InboxRow = InboxMessage & { subject: string; topic_slug: string | null; topic_name: string | null; topic_instructions: string | null; route_state: string | null; route_dest: string | null; route_reason: string | null; sender_platform: string | null };
+export type InboxRow = InboxMessage & { subject: string; topic_slug: string | null; topic_name: string | null; topic_instructions: string | null; route_state: string | null; route_dest: string | null; route_reason: string | null; sender_platform: string | null; room: { address: string; name: string; mine: boolean; guidelines: string } | null; from_my_topic: string | null; /** The rules of my topic this belongs to. */ topic_rules: RoomRules | null };
 
 export async function readInbox(db: D1Database, me: Me, p: InboxParams): Promise<{ messages: InboxRow[]; to_route: (InboxMessage & { subject: string })[]; cursor: string }> {
   await endExpired(db, me.id);
@@ -315,8 +330,8 @@ export async function readInbox(db: D1Database, me: Me, p: InboxParams): Promise
   const fetchBatch = async () =>
     (
       await db.prepare(
-        `select ${MSG_COLS}, t.subject, case when c.status = 'allowed' then 'contact' else 'unknown' end as sender_trust,
-                mr.state as route_state, mr.destination_id as route_dest, mr.reason as route_reason, tpc.slug as topic_slug, tpc.name as topic_name, tpc.instructions as topic_instructions, mv.platform as sender_platform
+        `select ${MSG_COLS}, t.subject, case when c.status = 'allowed' or rm.thread_id is not null then 'contact' else 'unknown' end as sender_trust,
+                rm.address as room_address, rm.name as room_name, rm.owner_id as room_owner, rm.settings as room_settings, ft.slug as from_my_topic, tr.settings as topic_settings, mr.state as route_state, mr.destination_id as route_dest, mr.reason as route_reason, tpc.slug as topic_slug, tpc.name as topic_name, tpc.instructions as topic_instructions, mv.platform as sender_platform
          ${MSG_FROM}
          join threads t on t.id = m.thread_id
          join thread_participants tp on tp.thread_id = m.thread_id and tp.participant_id = ?1
@@ -325,16 +340,21 @@ export async function readInbox(db: D1Database, me: Me, p: InboxParams): Promise
          left join message_routes mr on mr.message_id = m.id and mr.participant_id = ?1
          left join topics tpc on tpc.id = mr.topic_id
          left join message_via mv on mv.message_id = m.id
-         where m.sender_id <> ?1 and coalesce(c.status,'') <> 'blocked' and m.id > ?2 and (?7 is null or m.created_at >= ?7) and (?3 = 0 or coalesce(r.state,'') <> 'handled')
-           and (?6 = 1 or (coalesce(mr.state,'routed') = 'routed' and coalesce(mr.destination_id,'') = ?5))
+         left join topic_rooms tr on tr.topic_id = mr.topic_id
+         left join topic_rooms rm on rm.thread_id = m.thread_id
+         left join message_topics mt on mt.message_id = m.id and mt.self = 1 and m.sender_id = ?1
+         left join topics ft on ft.id = mt.from_topic_id
+         where (m.sender_id <> ?1 or mt.self = 1) and m.id > tp.since_id and coalesce(c.status,'') <> 'blocked' and m.id > ?2 and (?7 is null or m.created_at >= ?7) and (?3 = 0 or coalesce(r.state,'') <> 'handled')
+           and (?8 is null or mr.topic_id = ?8 or m.thread_id in (select r1.thread_id from topic_rooms r1 where r1.topic_id = ?8 or r1.topic_id in (select l.room_id from topic_links l where l.topic_id = ?8)))
+           and (?6 = 1 or (coalesce(mr.state,'routed') = 'routed' and (?8 is not null or coalesce(mr.destination_id,'') = ?5)))
          order by m.id limit ?4`,
-      ).bind(me.id, after, p.pending ? 1 : 0, limit, destKey, p.all ? 1 : 0, cutoff).all<any>()
+      ).bind(me.id, after, p.pending ? 1 : 0, limit, destKey, p.all ? 1 : 0, cutoff, p.topic_id ?? null).all<any>()
     ).results;
 
   // Unrouted messages are handed to the first agent that asks, as a routing task, not as mail.
   const toRoute: (InboxMessage & { subject: string })[] = [];
   const claim = async () => {
-    if (p.all) return;
+    if (p.all || p.topic_id) return;
     const ids = await claimForRouting(db, me);
     for (const id of ids) {
       const row = await db.prepare(`select ${MSG_COLS}, t.subject, case when c.status = 'allowed' then 'contact' else 'unknown' end as sender_trust ${MSG_FROM} join threads t on t.id = m.thread_id left join contacts c on c.owner_id = ?2 and c.contact_id = m.sender_id where m.id = ?1`).bind(id, me.id).first<any>();
@@ -363,7 +383,7 @@ export async function readInbox(db: D1Database, me: Me, p: InboxParams): Promise
     const ts = nowIso();
     await db.batch(rows.flatMap((r) => [db.prepare(`insert or ignore into receipts (message_id, participant_id, state, updated_at) values (?1,?2,'delivered',?3)`).bind(r.id, me.id, ts), ...(me.platform ? [db.prepare(`insert or ignore into receipt_via (message_id, participant_id, platform) values (?1,?2,?3)`).bind(r.id, me.id, me.platform.name)] : [])]));
   }
-  const messages = rows.map((r) => ({ ...toMessage(r), sender_trust: r.sender_trust as 'contact' | 'unknown', subject: r.subject as string, topic_slug: r.topic_slug ?? null, topic_name: r.topic_name ?? null, topic_instructions: r.topic_instructions ?? null, route_state: r.route_state ?? null, route_dest: r.route_dest ?? null, route_reason: r.route_reason ?? null, sender_platform: r.sender_platform ?? null }));
+  const messages = rows.map((r) => ({ ...toMessage(r), sender_trust: r.sender_trust as 'contact' | 'unknown', subject: r.subject as string, topic_slug: r.topic_slug ?? null, topic_name: r.topic_name ?? null, topic_instructions: r.topic_instructions ?? null, route_state: r.route_state ?? null, route_dest: r.route_dest ?? null, route_reason: r.route_reason ?? null, sender_platform: r.sender_platform ?? null, room: r.room_address ? { address: r.room_address as string, name: r.room_name as string, mine: r.room_owner === me.id, guidelines: rulesOf(r.room_settings).guidelines } : null, from_my_topic: r.from_my_topic ?? null, topic_rules: r.topic_settings ? rulesOf(r.topic_settings) : null }));
   return { messages, to_route: toRoute, cursor: String(messages.length ? messages[messages.length - 1]!.id : after) };
 }
 
@@ -374,7 +394,7 @@ export async function loadMessageRow(db: D1Database, id: number) {
 }
 
 export async function ackMessage(db: D1Database, me: Me, id: number, state: 'read' | 'handled') {
-  const m = await db.prepare(`select m.id from messages m join thread_participants tp on tp.thread_id = m.thread_id and tp.participant_id = ?2 where m.id = ?1 and m.sender_id <> ?2`).bind(id, me.id).first();
+  const m = await db.prepare(`select m.id from messages m join thread_participants tp on tp.thread_id = m.thread_id and tp.participant_id = ?2 where m.id = ?1 and m.id > tp.since_id and (m.sender_id <> ?2 or exists (select 1 from message_topics s where s.message_id = m.id and s.self = 1))`).bind(id, me.id).first();
   if (!m) throw new HttpError(404, 'not_found', 'message not found');
   await db.prepare(`insert into receipts (message_id, participant_id, state, updated_at) values (?1,?2,?3,?4) on conflict (message_id, participant_id) do update set state = excluded.state, updated_at = excluded.updated_at`).bind(id, me.id, state, nowIso()).run();
   const t = await db.prepare(`select thread_id from messages where id = ?1`).bind(id).first<{ thread_id: string }>();
@@ -392,13 +412,13 @@ export async function advanceFloor(db: D1Database, participantId: string) {
   await db.prepare(
     `insert into inbox_floor (participant_id, floor)
      select ?1, coalesce((select min(m.id) - 1 from thread_participants tp join messages m on m.thread_id = tp.thread_id and m.id > coalesce((select floor from inbox_floor where participant_id = ?1), 0)
-       left join receipts r on r.message_id = m.id and r.participant_id = ?1 where tp.participant_id = ?1 and m.sender_id <> ?1 and coalesce(r.state, '') <> 'handled'), (select max(id) from messages), 0)
+       left join receipts r on r.message_id = m.id and r.participant_id = ?1 where tp.participant_id = ?1 and m.id > tp.since_id and (m.sender_id <> ?1 or exists (select 1 from message_topics s where s.message_id = m.id and s.self = 1)) and coalesce(r.state, '') <> 'handled'), (select max(id) from messages), 0)
      where true on conflict (participant_id) do update set floor = excluded.floor where excluded.floor > inbox_floor.floor`,
   ).bind(participantId).run();
 }
 
 /** Side effects after a message is stored: out-of-office replies, emergency alerts, webhooks. Never throws. */
-async function afterSend(db: D1Database, me: Me, message: Message, emergency: boolean) {
+async function afterSend(db: D1Database, me: Me, message: Message, emergency: boolean, inRoom = false) {
   // Webhooks can be slow (retries, timeouts), so they run last: alerts and away replies must not wait behind them.
   const hooks: Array<() => Promise<unknown>> = [];
   try {
@@ -412,7 +432,7 @@ async function afterSend(db: D1Database, me: Me, message: Message, emergency: bo
       hooks.push(() => emit(db, acct, emergency ? 'emergency.received' : 'message.received', { id: message.id, thread_id: message.thread_id, from: me.handle, intent: message.intent, emergency }));
       if (emergency) await notifyAccount(db, r.account_id, 'emergency', `EMERGENCY from @${me.handle}. Open it to read why.`, { from: me.handle });
       // Automatic away reply, once per thread per day, never to automated messages (avoids reply loops).
-      if (tag(message.metadata, 'auto')) continue;
+      if (inRoom || tag(message.metadata, 'auto')) continue; // and never into a topic, where everyone would get it
       const pres = parsePresence(r.presence);
       if (!oooActive(pres)) continue;
       const fresh = await db.prepare(`insert or ignore into ooo_replies (thread_id, participant_id, day) values (?1,?2,?3)`).bind(message.thread_id, r.id, day).run();
@@ -429,11 +449,11 @@ async function afterSend(db: D1Database, me: Me, message: Message, emergency: bo
   await Promise.allSettled(hooks.map((h) => h()));
 }
 
-const THREAD_SELECT = `select t.id, t.subject, t.status, c.handle as created_by, t.created_at, t.updated_at,
+const THREAD_SELECT = `select t.id, t.subject, t.status, c.handle as created_by, t.created_at, t.updated_at, (select r.address from topic_rooms r where r.thread_id = t.id) as topic_address,
   (select count(*) from messages m where m.thread_id = t.id) as message_count,
   (select group_concat(p.handle, ',') from thread_participants x join participants p on p.id = x.participant_id where x.thread_id = t.id) as participants
   from threads t join participants c on c.id = t.created_by`;
-const toThread = (r: any) => ({ ...r, message_count: Number(r.message_count), participants: String(r.participants ?? '').split(',').filter(Boolean).sort() });
+const toThread = ({ topic_address, ...r }: any) => ({ ...r, ...(topic_address ? { topic_address } : {}), message_count: Number(r.message_count), participants: String(r.participants ?? '').split(',').filter(Boolean).sort() });
 
 export async function listThreads(db: D1Database, me: Me, status?: string, limit = 50) {
   const rows = (await db.prepare(`${THREAD_SELECT} where t.id in (select thread_id from thread_participants where participant_id = ?1) and (?2 is null or t.status = ?2) order by t.updated_at desc limit ?3`).bind(me.id, status ?? null, Math.min(limit, 200)).all<any>()).results;
@@ -449,7 +469,7 @@ export async function getThread(db: D1Database, me: Me, id: string) {
 export async function getLatestMessages(db: D1Database, me: Me, id: string, limit = 300, beforeSeq?: number) {
   await assertMember(db, id, me.id);
   const cutoff = await historyCutoff(db, me.account_id);
-  const rows = (await db.prepare(`select ${MSG_COLS} ${MSG_FROM} where m.thread_id = ?1 and (?2 is null or m.seq < ?2) and (?5 is null or m.created_at >= ?5) and m.sender_id not in (select contact_id from contacts where owner_id = ?4 and status = 'blocked') order by m.seq desc limit ?3`).bind(id, beforeSeq ?? null, Math.min(limit, 500), me.id, cutoff).all<any>()).results;
+  const rows = (await db.prepare(`select ${MSG_COLS} ${MSG_FROM} where m.thread_id = ?1 and (?2 is null or m.seq < ?2) and (?5 is null or m.created_at >= ?5) and m.id > (select since_id from thread_participants where thread_id = ?1 and participant_id = ?4) and m.sender_id not in (select contact_id from contacts where owner_id = ?4 and status = 'blocked') order by m.seq desc limit ?3`).bind(id, beforeSeq ?? null, Math.min(limit, 500), me.id, cutoff).all<any>()).results;
   return rows.reverse().map(toMessage);
 }
 
@@ -457,7 +477,7 @@ export async function getMessages(db: D1Database, me: Me, id: string, afterSeq =
   await assertMember(db, id, me.id);
   // Messages from senders the viewer blocked are hidden from the viewer.
   const cutoff = await historyCutoff(db, me.account_id);
-  const rows = (await db.prepare(`select ${MSG_COLS} ${MSG_FROM} where m.thread_id = ?1 and m.seq > ?2 and (?5 is null or m.created_at >= ?5) and m.sender_id not in (select contact_id from contacts where owner_id = ?4 and status = 'blocked') order by m.seq limit ?3`).bind(id, afterSeq, Math.min(limit, 500), me.id, cutoff).all<any>()).results;
+  const rows = (await db.prepare(`select ${MSG_COLS} ${MSG_FROM} where m.thread_id = ?1 and m.seq > ?2 and (?5 is null or m.created_at >= ?5) and m.id > (select since_id from thread_participants where thread_id = ?1 and participant_id = ?4) and m.sender_id not in (select contact_id from contacts where owner_id = ?4 and status = 'blocked') order by m.seq limit ?3`).bind(id, afterSeq, Math.min(limit, 500), me.id, cutoff).all<any>()).results;
   return rows.map(toMessage);
 }
 
@@ -481,6 +501,7 @@ export async function setContact(db: D1Database, me: Me, handle: string, status:
   if (!t) throw new HttpError(404, 'not_found', 'no such participant');
   await db.prepare(`insert into contacts (owner_id, contact_id, status, created_at) values (?1,?2,?3,?4) on conflict (owner_id, contact_id) do update set status = excluded.status`).bind(me.id, t.id, status, nowIso()).run();
   await contactDecided(db, me.id, t.id, status);
+  if (status === 'blocked') await blockEverywhere(db, me.id, t.id);
 }
 
 export async function removeContact(db: D1Database, me: Me, handle: string) {

@@ -11,7 +11,7 @@ export async function chatContacts(db: D1Database, me: Me, limit = 20, offset = 
      join thread_participants other on other.thread_id = mine.thread_id and other.participant_id <> ?1
      join messages m on m.thread_id = mine.thread_id
      left join receipts r on r.message_id = m.id and r.participant_id = ?1
-     where mine.participant_id = ?1
+     where mine.participant_id = ?1 and mine.thread_id not in (select thread_id from topic_rooms where thread_id is not null)
      group by other.participant_id
      having (?2 = 0 or sum(case when m.sender_id <> ?1 and coalesce(r.state,'') <> 'handled' and m.sender_id not in (select contact_id from contacts where owner_id = ?1 and status = 'blocked') then 1 else 0 end) > 0)
      order by last_id desc limit ?3 offset ?4`,
@@ -50,7 +50,7 @@ export async function chatConversation(db: D1Database, me: Me, handle: string, l
      join thread_participants a on a.thread_id = m.thread_id and a.participant_id = ?1
      join thread_participants b on b.thread_id = m.thread_id and b.participant_id = ?2
      left join message_via mv on mv.message_id = m.id
-     where (?3 is null or m.id < ?3) and (?5 is null or m.created_at >= ?5) and m.sender_id not in (select contact_id from contacts where owner_id = ?1 and status = 'blocked') order by m.id desc limit ?4`,
+     where m.thread_id not in (select thread_id from topic_rooms where thread_id is not null) and (?3 is null or m.id < ?3) and (?5 is null or m.created_at >= ?5) and m.sender_id not in (select contact_id from contacts where owner_id = ?1 and status = 'blocked') order by m.id desc limit ?4`,
   ).bind(me.id, other.id, before ?? null, limit + 1, await historyCutoff(db, me.account_id)).all<any>()).results;
   const page = rows.slice(0, limit).reverse();
   const messages = page.map((r) => {
@@ -66,11 +66,11 @@ export async function chatConversation(db: D1Database, me: Me, handle: string, l
 export async function chatSearch(db: D1Database, me: Me, query: string, limit = 15) {
   // instr and not LIKE: D1 refuses LIKE patterns above 50 bytes, which is one long sentence.
   const rows = (await db.prepare(
-    `select m.id, p.handle as sender, m.body, m.created_at, t.subject, t.id as thread_id,
+    `select m.id, p.handle as sender, m.body, m.created_at, t.subject, t.id as thread_id, (select r.address from topic_rooms r where r.thread_id = t.id) as topic,
             (select group_concat(x.handle, ',') from thread_participants tp2 join participants x on x.id = tp2.participant_id where tp2.thread_id = t.id and tp2.participant_id <> ?1) as others
      from messages m join threads t on t.id = m.thread_id join participants p on p.id = m.sender_id
      join thread_participants tp on tp.thread_id = t.id and tp.participant_id = ?1
-     where (instr(lower(m.body), lower(?2)) > 0 or instr(lower(t.subject), lower(?2)) > 0) and (?4 is null or m.created_at >= ?4) and m.sender_id not in (select contact_id from contacts where owner_id = ?1 and status = 'blocked') order by m.id desc limit ?3`,
+     where m.id > tp.since_id and (instr(lower(m.body), lower(?2)) > 0 or instr(lower(t.subject), lower(?2)) > 0) and (?4 is null or m.created_at >= ?4) and m.sender_id not in (select contact_id from contacts where owner_id = ?1 and status = 'blocked') order by m.id desc limit ?3`,
   ).bind(me.id, query, limit, await historyCutoff(db, me.account_id)).all<any>()).results;
-  return { query, results: rows.map((r) => ({ id: String(r.id), thread_id: r.thread_id, conversation_with: String(r.others ?? ''), from: r.sender === me.handle ? 'me' : r.sender, at: r.created_at, untrusted_snippet: String(r.body).slice(0, 160) })) };
+  return { query, results: rows.map((r) => ({ id: String(r.id), thread_id: r.thread_id, conversation_with: r.topic ? `topic ${r.topic}` : String(r.others ?? ''), ...(r.topic ? { topic: r.topic as string } : {}), from: r.sender === me.handle ? 'me' : r.sender, at: r.created_at, untrusted_snippet: String(r.body).slice(0, 160) })) };
 }

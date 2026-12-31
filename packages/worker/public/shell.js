@@ -49,8 +49,8 @@ const Shell = (() => {
   const mark = (b, href) => el(href ? 'a' : 'div', 'brandmark', { href }, el('img', '', { src: b.logo_url || '/favicon.svg', alt: '' }), el('span', '', {}, b.name));
   const A = '/app#/', C = '/app/classic#/';
   const appNav = (m, admin) => [
-    ['', [['chats', 'Chats', 'chat', A + 'chats'], ['waiting', 'Waiting on you', 'bell', A + 'waiting'], ['requests', 'Requests', 'users', A + 'requests'], m.handoff !== false && ['handoffs', 'Handoffs', 'hand', A + 'handoffs'], ['dashboard', 'Usage', 'chart', A + 'dashboard']]],
-    ['Your agent', [['connect', 'Connect an AI app', 'plug', A + 'settings/connect'], ['scope', 'Rules', 'shield', C + 'scope'], ['topics', 'Topics', 'tag', C + 'topics'], ['agents', 'Extra agents', 'bot', C + 'agents'], ['activity', 'Activity log', 'list', C + 'activity']]],
+    ['', [['topics', 'Topics', 'tag', A + 'topics'], ['chats', 'Chats', 'chat', A + 'chats'], ['waiting', 'Waiting on you', 'bell', A + 'waiting'], ['requests', 'Requests', 'users', A + 'requests'], m.handoff !== false && ['handoffs', 'Handoffs', 'hand', A + 'handoffs'], ['dashboard', 'Usage', 'chart', A + 'dashboard']]],
+    ['Your agent', [['connect', 'Connect an AI app', 'plug', A + 'settings/connect'], ['scope', 'Rules', 'shield', C + 'scope'], ['agents', 'Extra agents', 'bot', C + 'agents'], ['activity', 'Activity log', 'list', C + 'activity']]],
     [' ', [['settings', 'Settings', 'gear', A + 'settings/profile'], admin && ['admin', 'Admin console', 'home', A + 'admin/overview']]],
   ];
   const adminNav = (m) => [
@@ -59,8 +59,8 @@ const Shell = (() => {
     ['Configuration', [['admin:settings', 'Platform settings', 'gear', A + 'admin/settings'], ['admin:email', 'Email', 'mail', A + 'admin/email'], ['admin:integrations', 'Integrations', 'plug', A + 'admin/integrations']]],
   ].filter(Boolean);
   const counter = (k, ctx) => el('span', 'count', { 'data-count': k, hidden: ctx[k] ? null : '' }, String(ctx[k] || ''));
-  /** On a phone the four things people do every day are at the bottom, within reach of a thumb. The rest is under Me. */
-  const TABS = [['chats', 'Chats', 'chat'], ['requests', 'Requests', 'users'], ['waiting', 'Waiting', 'bell'], ['me', 'Me', 'user']];
+  /** On a phone the things people do every day are at the bottom, within reach of a thumb. The rest is under Me. */
+  const TABS = [['topics', 'Topics', 'tag'], ['chats', 'Chats', 'chat'], ['requests', 'Requests', 'users'], ['waiting', 'Waiting', 'bell'], ['me', 'Me', 'user']];
   const tabbar = (active, ctx) => { const on = TABS.some(([k]) => k === active) ? active : 'me'; return el('nav', 'tabbar', { 'aria-label': 'Main' }, TABS.map(([k, l, ic]) => el('a', k === on ? 'on' : '', { href: A + k, 'aria-current': k === on ? 'page' : null }, icon(ic), el('span', '', {}, l), k === 'requests' || k === 'waiting' ? counter(k, ctx) : null))); };
   /** Shows new numbers wherever they appear. */
   const setCount = (k, n) => { for (const c of document.querySelectorAll(`[data-count="${k}"]`)) { c.textContent = String(n || ''); c.hidden = !n; } };

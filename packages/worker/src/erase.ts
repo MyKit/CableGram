@@ -4,10 +4,16 @@
  * added here.
  */
 import { nowIso, randomToken, sha256Hex } from './util.js';
+import { closeRooms } from './topics.js';
 
 export async function eraseAccount(db: D1Database, accountId: string) {
   const id = (await db.prepare(`select id from participants where account_id = ?1 and kind <> 'service' limit 1`).bind(accountId).first<{ id: string }>())?.id ?? '';
   await db.batch([
+    ...closeRooms(db, id),
+    db.prepare(`delete from topic_members where participant_id = ?1`).bind(id),
+    db.prepare(`delete from topic_links where topic_id in (select id from topics where account_id = ?1)`).bind(accountId),
+    db.prepare(`delete from message_topics where message_id in (select id from messages where sender_id = ?1)`).bind(id),
+    db.prepare(`delete from permission_requests where account_id = ?1`).bind(accountId),
     db.prepare(`delete from connection_requests where from_id = ?1 or to_id = ?1`).bind(id),
     db.prepare(`delete from contact_rules where owner_id = ?1 or contact_id = ?1`).bind(id),
     db.prepare(`delete from push_subscriptions where account_id = ?1`).bind(accountId),

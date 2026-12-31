@@ -24,7 +24,7 @@ type Opts = { waitUntil?: (p: Promise<unknown>) => void };
 const isOpen = (r: Row) => r.status === 'open' && r.closes_at > nowIso();
 
 async function load(db: D1Database, me: Me, id: string): Promise<Row> {
-  const r = await db.prepare(`select r.* from rounds r join thread_participants tp on tp.thread_id = r.thread_id and tp.participant_id = ?2 where r.id = ?1`).bind(id, me.id).first<Row>();
+  const r = await db.prepare(`select r.* from rounds r join thread_participants tp on tp.thread_id = r.thread_id and tp.participant_id = ?2 where r.id = ?1 and not (tp.since_id > 0 and exists (select 1 from topic_rooms q join topic_members k on k.topic_id = q.topic_id where q.thread_id = r.thread_id and k.participant_id = tp.participant_id and k.decided_at > r.created_at))`).bind(id, me.id).first<Row>();
   if (!r) throw new HttpError(404, 'not_found', 'no such round');
   return r;
 }
@@ -83,7 +83,7 @@ export async function viewRound(db: D1Database, me: Me, id: string) {
   };
 }
 export async function listRounds(db: D1Database, me: Me) {
-  const ids = (await db.prepare(`select r.id from rounds r join thread_participants tp on tp.thread_id = r.thread_id and tp.participant_id = ?1 order by r.created_at desc limit 20`).bind(me.id).all<{ id: string }>()).results;
+  const ids = (await db.prepare(`select r.id from rounds r join thread_participants tp on tp.thread_id = r.thread_id and tp.participant_id = ?1 where 1 = 1 and not (tp.since_id > 0 and exists (select 1 from topic_rooms q join topic_members k on k.topic_id = q.topic_id where q.thread_id = r.thread_id and k.participant_id = tp.participant_id and k.decided_at > r.created_at)) order by r.created_at desc limit 20`).bind(me.id).all<{ id: string }>()).results;
   return Promise.all(ids.map((r) => viewRound(db, me, r.id)));
 }
 

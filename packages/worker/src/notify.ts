@@ -19,13 +19,14 @@ export const EVENT_CATALOG = [
   { key: 'agent_waiting', label: 'Your agent is waiting for you', description: 'Your agent finished a check and has questions only you can answer.', default: true },
   { key: 'contact_message', label: 'Message from an approved contact', description: 'Every new message from someone you have approved.', default: true },
   { key: 'unknown_message', label: 'More messages from someone not yet approved', description: 'Follow-ups from a sender you have not decided on.', default: true },
-  { key: 'topic_message', label: 'Message on one of your topics', description: 'A message that was routed to a topic you defined.', default: true },
+  { key: 'topic_message', label: 'Message on one of your topics', description: 'A message in one of your topics or in a topic you joined.', default: true },
   { key: 'request_update', label: 'News about your requests', description: 'Someone accepted your connection request or asked you a question.', default: true },
   { key: 'auto_reply_sent', label: 'Automatic reply sent', description: 'An automatic reply was sent for you.', default: false },
   { key: 'emergency', label: 'Emergency message', description: 'An approved contact marked a message as an emergency. Breaks through away status and quiet hours.', default: true },
   { key: 'follow_up', label: 'Follow-up due', description: 'A reminder you set for a conversation is due.', default: true },
   { key: 'deadline', label: 'Answer due within a day', description: 'Someone needs an answer from you within 24 hours.', default: true },
   { key: 'commitment', label: 'Promise due', description: 'Something you committed to is due within a day or overdue.', default: true },
+  { key: 'app_connected', label: 'AI app connected', description: 'An AI app was connected to your account or was given more permission.', default: true },
   { key: 'handoff_ready', label: 'Context handoff ready', description: 'One of your agents sent context to another of your agents.', default: true },
 ] as const;
 export type EventKey = (typeof EVENT_CATALOG)[number]['key'];
@@ -113,7 +114,7 @@ export async function notifyAccount(db: D1Database, accountId: string, event: Ev
 }
 
 /** Called after a message is stored. Picks the single most important event for each recipient. Alerts never contain message content. */
-export async function notifyRecipients(db: D1Database, m: { id: string; thread_id: string; sender_id: string; sender: string; intent: string; subject: string; body: string; hasItems: boolean }) {
+export async function notifyRecipients(db: D1Database, m: { id: string; thread_id: string; sender_id: string; sender: string; intent: string; subject: string; body: string; hasItems: boolean; /** Address of the topic it was written in. */ topic?: string }) {
   try {
     const rcpts = (await db.prepare(`select p.id as pid, p.account_id, c.status as rel, t.slug,
         exists (select 1 from messages x join thread_participants y on y.thread_id = x.thread_id and y.participant_id = p.id where x.sender_id = ?2 and x.id < ?3) as earlier,
@@ -125,7 +126,7 @@ export async function notifyRecipients(db: D1Database, m: { id: string; thread_i
     const kind = classify(`${m.subject}\n${m.body}`, m.hasItems);
     for (const r of rcpts) {
       if (r.rel === 'blocked') continue;
-      const approved = r.rel === 'allowed';
+      const approved = !!m.topic || r.rel === 'allowed';
       // most important first
       const [event, text]: [EventKey, string] = screen.suspicious
         ? ['flagged', `Suspicious message from ${m.sender}: held, not acted on.`]
@@ -135,10 +136,12 @@ export async function notifyRecipients(db: D1Database, m: { id: string; thread_i
             ? ['contact_request', `${m.sender} wants to contact you for the first time. Allow or block?`]
             : !approved
               ? ['unknown_message', `New message from ${m.sender} (not approved yet).`]
+              : m.topic
+                ? ['topic_message', `New message from ${m.sender} in ${m.topic}.`]
               : r.slug
                 ? ['topic_message', `New message from ${m.sender} on #${r.slug}.`]
                 : ['contact_message', `New message from ${m.sender}.`];
-      await notifyAccount(db, r.account_id, event, `${text} Open your chat and ask your agent to check its inbox.`, { from: m.sender, path: r.group_size > 2 ? `/app#/thread/${m.thread_id}` : `/app#/chats/${encodeURIComponent(m.sender)}` });
+      await notifyAccount(db, r.account_id, event, `${text} Open your chat and ask your agent to check its inbox.`, { from: m.sender, path: m.topic ? `/app#/topics/${encodeURIComponent(m.topic)}` : r.group_size > 2 ? `/app#/thread/${m.thread_id}` : `/app#/chats/${encodeURIComponent(m.sender)}` });
     }
   } catch (e) {
     console.error('notify failed', safeError(e));

@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { waitUntilOf } from './auth.js';
 import { addCommitment, listCommitments, moveCommitment } from './commitments.js';
 import { countRequests } from './connections.js';
+import { countRoomRequests } from './topics.js';
 import { ackMessage, logActivity, sendMessage, type Me } from './core.js';
 import { hit } from './db.js';
 import { loadEmailPrefs, saveEmailPrefs } from './digest.js';
@@ -30,7 +31,7 @@ const log = (c: any, action: string, detail: Record<string, unknown> = {}) => lo
 // ---- waiting on me ------------------------------------------------------------------------------------------------
 extrasApi.get('/api/waiting', async (c) => {
   const { db, me } = ctx(c);
-  return c.json({ ...(await waitingOn(db, me)), requests: await countRequests(db, me.id), commitments: await listCommitments(db, me), planned: (await listFollowUps(db, me)).filter((f) => f.status === 'pending') });
+  return c.json({ ...(await waitingOn(db, me)), requests: (await countRequests(db, me.id)) + (await countRoomRequests(db, me)), commitments: await listCommitments(db, me), planned: (await listFollowUps(db, me)).filter((f) => f.status === 'pending') });
 });
 extrasApi.post('/api/waiting/:id{[0-9]+}/reply', async (c) => {
   const { db, me } = ctx(c), id = Number(c.req.param('id'));

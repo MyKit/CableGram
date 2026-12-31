@@ -70,7 +70,7 @@ export async function runFollowUps(db: D1Database, now = new Date()) {
       join participants p on p.id = tp.participant_id and p.disabled = 0 and p.account_id is not null
       join participants s on s.id = m.sender_id
       left join receipts r on r.message_id = m.id and r.participant_id = tp.participant_id
-    where m.deadline > ?1 and m.deadline <= ?2 and coalesce(r.state,'') <> 'handled'
+    where m.id > tp.since_id and m.deadline > ?1 and m.deadline <= ?2 and coalesce(r.state,'') <> 'handled'
       and not exists (select 1 from contacts b where b.owner_id = tp.participant_id and b.contact_id = m.sender_id and b.status = 'blocked')
       and not exists (select 1 from messages x where x.thread_id = m.thread_id and x.id > m.id and x.sender_id = tp.participant_id and ${ANSWERS})
       and not exists (select 1 from reminders_sent q where q.kind = 'deadline' and q.ref = cast(m.id as text) and q.participant_id = tp.participant_id)
@@ -91,7 +91,7 @@ export async function waitingOn(db: D1Database, me: Me) {
       from messages m join threads t on t.id = m.thread_id and t.status = 'open' join thread_participants tp on tp.thread_id = m.thread_id and tp.participant_id = ?1 join participants p on p.id = m.sender_id
       left join contacts c on c.owner_id = ?1 and c.contact_id = m.sender_id left join receipts r on r.message_id = m.id and r.participant_id = ?1
       left join rounds rd on rd.id = ${tagSql('m', 'round')} and rd.thread_id = m.thread_id and rd.organiser = m.sender_id
-    where m.sender_id <> ?1 and (rd.id is null or (rd.status = 'open' and rd.closes_at > ?2 and not exists (select 1 from round_entries e where e.round_id = rd.id and e.participant_id = ?1))) and (m.intent in ('ask','propose','counter','needs_info','needs_human') or m.deadline is not null) and coalesce(r.state,'') <> 'handled' and ${NOT_BLOCKED}
+    where m.sender_id <> ?1 and m.id > tp.since_id and (rd.id is null or (rd.status = 'open' and rd.closes_at > ?2 and not exists (select 1 from round_entries e where e.round_id = rd.id and e.participant_id = ?1))) and (m.intent in ('ask','propose','counter','needs_info','needs_human') or m.deadline is not null) and coalesce(r.state,'') <> 'handled' and ${NOT_BLOCKED}
       and not exists (select 1 from messages x where x.thread_id = m.thread_id and x.id > m.id and x.sender_id = ?1 and ${ANSWERS})
     order by m.deadline is null, m.deadline, m.id desc limit 100`).bind(me.id, nowIso()).all<any>()).results;
   const last = me.account_id ? await db.prepare(`select at, body from summaries where account_id = ?1 and at > ?2 order by id desc limit 1`).bind(me.account_id, new Date(Date.now() - 7 * 86400_000).toISOString()).first<{ at: string; body: string }>() : null;

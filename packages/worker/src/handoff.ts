@@ -10,6 +10,7 @@ import { notifyAccount } from './notify.js';
 import { emit } from './devapi.js';
 import { logActivity, type Me } from './core.js';
 import { HttpError, nowIso, uuid } from './util.js';
+import { myRoom } from './topics.js';
 
 const SECRET_PATTERNS: [RegExp, string][] = [
   [/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED AWS KEY]'],
@@ -73,6 +74,7 @@ export const HandoffInput = z.object({
   summary: z.string().trim().min(1).max(8000).describe('Goal, decisions so far, current state, open questions, next steps.'),
   body: z.string().max(200_000).default('').describe('Details: key code, files, links, notes. Use "## " headings so sections can be loaded one by one.'),
   transcript: z.string().max(1_000_000).default('').describe('Optional raw transcript (e.g. the session file). Loaded in chunks.'),
+  topic: z.string().max(100).optional().describe('Your topic (project) this belongs to, for example "launch".'),
   expires_in_days: z.number().int().min(1).max(90).default(7),
 });
 
@@ -82,14 +84,15 @@ export async function createHandoff(db: D1Database, me: Me, raw: unknown) {
   if (!me.account_id) throw new HttpError(403, 'forbidden', 'handoffs need an account');
   await assertFeature(db, me.account_id, 'handoff');
   const b = HandoffInput.parse(raw);
+  const topic = b.topic ? (await myRoom(db, me, b.topic)).topic_id : null;
   await reserve(db, me.account_id, 'handoffs'); // counted before it is stored, so many at once cannot pass the limit
   const s = scrubSecrets(b.summary), d = scrubSecrets(b.body), t = scrubSecrets(b.transcript);
   const id = uuid();
   const from = me.destination_name ?? me.platform?.name ?? 'default';
   const size = s.text.length + d.text.length + t.text.length;
   const expires = new Date(Date.now() + b.expires_in_days * 86400_000).toISOString();
-  await db.prepare(`insert into handoffs (id, account_id, participant_id, from_agent, to_agent, title, summary, body, transcript, redactions, size, created_at, expires_at) values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)`)
-    .bind(id, me.account_id, me.id, from, b.to_agent, b.title, s.text, d.text, t.text, s.redactions + d.redactions + t.redactions, size, nowIso(), expires).run();
+  await db.prepare(`insert into handoffs (id, account_id, participant_id, from_agent, to_agent, title, summary, body, transcript, redactions, size, created_at, expires_at, topic_id) values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)`)
+    .bind(id, me.account_id, me.id, from, b.to_agent, b.title, s.text, d.text, t.text, s.redactions + d.redactions + t.redactions, size, nowIso(), expires, topic).run();
   await logActivity(db, me.account_id, 'agent', 'handoff_created', { id, to: b.to_agent, redactions: s.redactions + d.redactions + t.redactions });
   await notifyAccount(db, me.account_id, 'handoff_ready', `Handoff ready from ${from}: "${b.title}". In your other AI app, ask it to load your latest handoff.`);
   await emit(db, me.account_id, 'handoff.ready', { id, title: b.title, from_agent: from, to_agent: b.to_agent });
@@ -97,7 +100,7 @@ export async function createHandoff(db: D1Database, me: Me, raw: unknown) {
 }
 
 export async function listHandoffs(db: D1Database, accountId: string, limit = 20) {
-  return (await db.prepare(`select id, from_agent, to_agent, title, redactions, size, created_at, expires_at, loaded_at, revoked_at, length(transcript) as transcript_chars from handoffs where account_id = ?1 order by created_at desc limit ?2`).bind(accountId, limit).all<any>()).results
+  return (await db.prepare(`select id, from_agent, to_agent, title, (select slug from topics t where t.id = handoffs.topic_id) as topic, redactions, size, created_at, expires_at, loaded_at, revoked_at, length(transcript) as transcript_chars from handoffs where account_id = ?1 order by created_at desc limit ?2`).bind(accountId, limit).all<any>()).results
     .map((h) => ({ ...h, status: h.revoked_at ? 'revoked' : h.expires_at < nowIso() ? 'expired' : h.loaded_at ? 'loaded' : 'ready' }));
 }
 
@@ -107,12 +110,13 @@ const sectionsOf = (body: string) => {
 };
 
 /** Loads a handoff in layers. No args: the newest live one addressed to this agent (or "any"). */
-export async function loadHandoff(db: D1Database, me: Me, a: { id?: string; section?: number; transcript_chunk?: number }) {
+export async function loadHandoff(db: D1Database, me: Me, a: { id?: string; section?: number; transcript_chunk?: number; topic?: string }) {
   if (!me.account_id) throw new HttpError(403, 'forbidden', 'handoffs need an account');
   const agentName = me.destination_name ?? 'default';
+  const topic = !a.id && a.topic ? (await myRoom(db, me, a.topic)).topic_id : null;
   const h = a.id
     ? await db.prepare(`select * from handoffs where id = ?1 and account_id = ?2`).bind(a.id, me.account_id).first<any>()
-    : await db.prepare(`select * from handoffs where account_id = ?1 and revoked_at is null and expires_at > ?2 and (to_agent in ('any', ?3) or ?3 = 'default') order by created_at desc limit 1`).bind(me.account_id, nowIso(), agentName).first<any>();
+    : await db.prepare(`select * from handoffs where account_id = ?1 and revoked_at is null and expires_at > ?2 and (to_agent in ('any', ?3) or ?3 = 'default') and (?4 is null or topic_id = ?4) order by created_at desc limit 1`).bind(me.account_id, nowIso(), agentName, topic).first<any>();
   if (!h) throw new HttpError(404, 'not_found', 'no handoff waiting for you');
   if (h.revoked_at) throw new HttpError(410, 'revoked', 'this handoff was revoked');
   if (h.expires_at < nowIso()) throw new HttpError(410, 'expired', 'this handoff expired');

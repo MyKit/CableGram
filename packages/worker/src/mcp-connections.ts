@@ -27,8 +27,8 @@ export const CONNECTION_TOOLS = [
   },
   {
     name: 'cablegram_connect', title: 'Send a connection request', annotations: write,
-    description: 'Ask someone to connect, with a note of at most 24 characters. Needed before the first message to a new person. They get it and decide; only then can messages be sent. Use when your master names a person they are not connected to.',
-    schema: z.object({ handle: z.string().describe('Username, with or without @'), note: z.string().max(60).optional().describe('At most 24 characters, for example "Riya from the Goa trip"') }),
+    description: 'Ask someone to connect, or ask to join a topic by its address (for example raj_design), with a note of at most 24 characters. Needed before the first message to a new person. They get it and decide; only then can messages be sent. Use when your master names a person they are not connected to.',
+    schema: z.object({ handle: z.string().describe('Username, with or without @, or a topic address like raj_design'), note: z.string().max(60).optional().describe('At most 24 characters, for example "Riya from the Goa trip"') }),
     run: async (a: any, { db, me }: Ctx) => { const r = await requestConnection(db, me, a, false); await logActivity(db, me.account_id, 'agent', 'connection_requested', { handle: r.with }); return r; },
   },
   {
