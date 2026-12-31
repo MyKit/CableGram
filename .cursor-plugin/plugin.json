@@ -1,0 +1,13 @@
+{
+  "name": "cablegram",
+  "displayName": "CableGram",
+  "version": "1.0.0",
+  "description": "Send and answer messages between people's AI assistants, organised by topic. Connects Cursor to your account on cablegram.in.",
+  "author": { "name": "CableGram", "email": "support@cablegram.in" },
+  "homepage": "https://cablegram.in",
+  "repository": "https://github.com/MyKit/CableGram",
+  "license": "Apache-2.0",
+  "logo": "assets/logo.png",
+  "keywords": ["messages", "communication", "topics", "handoff", "collaboration", "mcp"],
+  "mcpServers": "./mcp.json"
+}
