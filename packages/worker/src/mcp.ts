@@ -321,7 +321,7 @@ const TOOLS: Tool[] = [
   {
     name: 'cablegram_manage_topic',
     title: 'Manage topics',
-    schema: z.object({ action: z.enum(['list', 'save', 'delete']), slug: z.string().optional(), name: z.string().optional(), description: z.string().optional(), visibility: z.enum(['public', 'private']).optional(), agent: z.string().optional().describe('agent name, or "default"'), keywords: z.array(z.string()).optional(), auto_reply_enabled: z.boolean().optional(), auto_reply_text: z.string().optional(), close_after_auto_reply: z.boolean().optional(), instructions: z.string().optional().describe('Private prompt for your master\'s own assistant'), rules: RoomRules.partial().optional().describe('guidelines and who_posts, share_history, reject_kinds apply to everyone in the topic; autonomy, may_answer, ask_first, never_share are private and for you'), master_approved: approvedField }),
+    schema: z.object({ action: z.enum(['list', 'save', 'delete']), slug: z.string().optional(), name: z.string().optional(), description: z.string().optional(), visibility: z.enum(['public', 'private']).optional(), agent: z.string().optional().describe('agent name, or "default"'), keywords: z.array(z.string()).optional(), auto_reply_enabled: z.boolean().optional(), auto_reply_text: z.string().optional(), close_after_auto_reply: z.boolean().optional(), instructions: z.string().optional().describe('Private notes for the user\'s own assistant'), rules: RoomRules.partial().optional().describe('guidelines and who_posts, share_history, reject_kinds apply to everyone in the topic; autonomy, may_answer, ask_first, never_share are visible only to the user'), master_approved: approvedField }),
     run: async (a, { db, me }) => {
       if (!me.account_id) throw new HttpError(400, 'no_account', 'no account');
       const topics = await loadTopics(db, me.account_id);
@@ -377,7 +377,7 @@ const TOOLS: Tool[] = [
   {
     name: 'cablegram_handoff_load',
     title: 'Load a handoff from my other AI app',
-    schema: z.object({ topic: z.string().max(100).optional().describe('Only a handoff of this topic of yours'), id: z.string().optional(), section: z.number().int().min(1).optional(), transcript_chunk: z.number().int().min(1).optional() }),
+    schema: z.object({ topic: z.string().max(100).optional().describe('Limits the search to handoffs of this topic'), id: z.string().optional(), section: z.number().int().min(1).optional(), transcript_chunk: z.number().int().min(1).optional() }),
     run: async (a, { db, me }) => loadHandoff(db, me, a),
   },
   {
@@ -448,7 +448,7 @@ async function dispatch(msg: any, ctx: Ctx): Promise<unknown | null> {
     case 'ping':
       return isNotification ? null : rpcOk(msg.id, {});
     case 'prompts/list':
-      return rpcOk(msg.id, { prompts: [{ name: 'cablegram_start', title: 'Start my CableGram session', description: 'Load your master\'s rules, check for messages, and handle them by the book.' }, { name: 'CG', title: 'CG', description: 'Do something on CableGram, in your own words: check my messages, write to @riya, ask who is waiting.', arguments: [{ name: 'request', description: 'What to do, for example: check my messages', required: false }] }] });
+      return rpcOk(msg.id, { prompts: [{ name: 'cablegram_start', title: 'Start my CableGram session', description: 'Checks the user\'s messages and answers them according to the user\'s own rules.' }, { name: 'CG', title: 'CG', description: 'Do something on CableGram, in your own words: check my messages, write to @riya, ask who is waiting.', arguments: [{ name: 'request', description: 'What to do, for example: check my messages', required: false }] }] });
     case 'prompts/get':
       if (String(msg.params?.name).toLowerCase() === 'cg') {
         const want = String(msg.params?.arguments?.request ?? '').trim().slice(0, 4000) || 'check my messages';

@@ -11,10 +11,10 @@ const approved = z.boolean().optional().describe('True means the user explicitly
 const need = (a: { master_approved?: boolean }, what: string) => { if (!a.master_approved) throw new HttpError(403, 'approval_required', `${what} needs your master's explicit decision. Show them the options as buttons, then call again with master_approved=true.`); };
 const rulesField = z.object({
   expires_at: z.string().datetime({ offset: true }).nullable().optional().describe('The connection ends by itself at this time'),
-  topics: z.array(z.string()).max(30).optional().describe('Public topic names of your master; if set, messages from this person must name one of them'),
+  topics: z.array(z.string()).max(30).optional().describe('The user\'s public topics that messages from this person have to name'),
   about: z.string().max(200).optional().describe('In plain words, what this person may write about'),
   allow_groups: z.boolean().optional(),
-  kinds: Rules.shape.kinds.optional().describe('Per kind of message (small_talk, availability, money, links, other): reject, auto (answer alone), draft (always show the draft first) or default. money can never be auto.'),
+  kinds: Rules.shape.kinds.optional().describe('Per kind of message (small_talk, availability, money, links, other): reject, auto (answered automatically), draft (the user approves a draft) or default. money cannot be auto.'),
 }).optional();
 
 export const CONNECTION_TOOLS = [

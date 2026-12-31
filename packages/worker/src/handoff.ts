@@ -69,12 +69,12 @@ export function scrubSecrets(text: string): { text: string; redactions: number }
 }
 
 export const HandoffInput = z.object({
-  to_agent: z.string().trim().min(1).max(64).default('any').describe('Name of your other agent (e.g. "gemini", "claude-code") or "any".'),
+  to_agent: z.string().trim().min(1).max(64).default('any').describe('Name of the user\'s other agent (e.g. "gemini", "claude-code") or "any".'),
   title: z.string().trim().min(1).max(160),
   summary: z.string().trim().min(1).max(8000).describe('Goal, decisions so far, current state, open questions, next steps.'),
-  body: z.string().max(200_000).default('').describe('Details: key code, files, links, notes. Use "## " headings so sections can be loaded one by one.'),
+  body: z.string().max(200_000).default('').describe('Details: key code, files, links, notes. Sections under "## " headings can be loaded one by one.'),
   transcript: z.string().max(1_000_000).default('').describe('Optional raw transcript (e.g. the session file). Loaded in chunks.'),
-  topic: z.string().max(100).optional().describe('Your topic (project) this belongs to, for example "launch".'),
+  topic: z.string().max(100).optional().describe('The user\'s topic (project) this belongs to, for example "launch".'),
   expires_in_days: z.number().int().min(1).max(90).default(7),
 });
 

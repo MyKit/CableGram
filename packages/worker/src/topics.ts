@@ -348,4 +348,4 @@ export const fromTopicStatements = (db: D1Database, threadId: string, seq: numbe
   db.prepare(`insert or ignore into message_topics (message_id, from_topic_id, self) select id, ?3, ?4 from messages where thread_id = ?1 and seq = ?2`).bind(threadId, seq, from, room && room.owner_id === me.id && room.topic_id !== from ? 1 : 0),
   ...(room && room.topic_id !== from ? [db.prepare(`insert into topic_links (topic_id, room_id, last_at) values (?1,?2,?3) on conflict (topic_id, room_id) do update set last_at = excluded.last_at`).bind(from, room.topic_id, nowIso())] : []),
 ];
-export const SendAddressed = SendMessageBase.extend({ from_topic: z.string().max(100).optional().describe('YOUR topic (this chat or project) that is writing, for example "launch". Private: the others never see it.') });
+export const SendAddressed = SendMessageBase.extend({ from_topic: z.string().max(100).optional().describe('The user\'s own topic the message comes from, for example "launch". The recipients do not see it.') });

@@ -20,7 +20,7 @@ describe('what app directories check about our tools', () => {
   it('descriptions state facts: no orders to the AI app, no other tools, no advertising', () => {
     for (const x of tools) {
       expect([x.name, x.description]).toEqual([x.name, expect.not.stringMatching(/cablegram_\w+|\b(only call|call this|first in every|every conversation|your master|you should|show (it|them|your))\b/i)]);
-      expect(JSON.stringify(x.inputSchema)).not.toMatch(/Set true ONLY/);
+      expect(JSON.stringify(x.inputSchema)).not.toMatch(/Set true ONLY|your master|always|\byou(r)?\b|cablegram_\w+/i);
     }
   });
   it('a tool that changes something does not also offer to look, and the looking half cannot change anything', async () => {
