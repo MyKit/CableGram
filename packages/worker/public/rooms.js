@@ -1,7 +1,7 @@
 /* Topics: one per project, each with its own address, conversation, people, handoffs and rules. Uses the helpers of app.js. */
 'use strict';
 const topicHref = (address, tab) => '#/topics/' + encodeURIComponent(address) + (tab ? '/' + tab : '');
-const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+const counted = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const addressLine = (a) => h('span', { class: 'row addr' }, h('code', {}, a), copyBtn(a));
 /** People asking to join my topics and invitations for me, as cards with the decision on them. Also shown under Requests. */
 function topicRequests(r, again) {
@@ -26,7 +26,7 @@ function joinTopic(after) {
 }
 async function topicsScreen() {
   const r = await api('GET', '/api/rooms'), asks = topicRequests(r, () => { countWaiting(true); return topicsScreen(); });
-  const row = (t) => ({ href: topicHref(t.address), cells: [h('div', {}, h('a', { href: topicHref(t.address) }, h('b', {}, t.name)), h('div', { class: 'muted small' }, t.address)), plural(t.people, 'person', 'people'), t.requests ? h('span', { class: 'badge warn' }, plural(t.requests, 'request', 'requests')) : t.visibility === 'public' ? h('span', { class: 'badge' }, 'listed') : '', t.waiting ? h('span', { class: 'unread' }, String(t.waiting)) : h('span', { class: 'muted small' }, ago(t.updated_at))] });
+  const row = (t) => ({ href: topicHref(t.address), cells: [h('div', {}, h('a', { href: topicHref(t.address) }, h('b', {}, t.name)), h('div', { class: 'muted small' }, t.address)), counted(t.people, 'person', 'people'), t.requests ? h('span', { class: 'badge warn' }, counted(t.requests, 'request', 'requests')) : t.visibility === 'public' ? h('span', { class: 'badge' }, 'listed') : '', t.waiting ? h('span', { class: 'unread' }, String(t.waiting)) : h('span', { class: 'muted small' }, ago(t.updated_at))] });
   page('topics', pageHead('Topics', 'One topic for every project or chat. Each has its own address, people and rules.', h('button', { class: 'btn', onclick: () => joinTopic(topicsScreen) }, 'Join a topic'), h('button', { class: 'btn primary', onclick: newTopic }, icon('plus', 16), 'New topic')), startCard(),
     asks.length ? h('div', { class: 'stack mb' }, asks) : null,
     r.mine.length ? tableCard(null, r.mine.map(row), { title: 'My topics' }) : h('div', { class: 'card' }, emptyBox('No topics yet', 'Make one for each project. Your AI app can also do it: say “CG open a topic for this project”.', h('button', { class: 'btn primary', onclick: newTopic }, 'Make the first one'))),

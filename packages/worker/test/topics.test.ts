@@ -1,5 +1,7 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { makeApp } from './helpers.js';
+import { Script } from 'node:vm';
+import { ADMIN_JS, APP_JS } from '../src/ui.generated.js';
 
 const t = makeApp({ FIRST_CONTACT: 'contacts' });
 type U = Awaited<ReturnType<typeof t.signup>>;
@@ -205,4 +207,9 @@ describe('leaving', () => {
     expect(row(`select count(*) as n from topic_rooms where owner_id = ? and (settings <> '{}' or closed_at is null)`, id).n).toBe(0);
     expect((await raj.tool('cablegram_connect', { handle: 'maya_launch' })).text).toContain('unknown');
   });
+});
+
+describe('the browser files', () => {
+  // Both run on one page. A name declared in both stops the whole admin console from loading.
+  it('do not declare the same name twice', () => { expect(() => new Script(APP_JS + '\n' + ADMIN_JS)).not.toThrow(); });
 });
