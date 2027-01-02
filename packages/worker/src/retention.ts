@@ -20,6 +20,7 @@ export async function runRetention(db: D1Database, now = Date.now()) {
     db.prepare(`delete from ooo_replies where day < ?1`).bind(daysAgo(7, now).slice(0, 10)),
     db.prepare(`delete from throttle where w < ?1`).bind(Math.floor(now / 1000) - 7 * 86400),
     db.prepare(`delete from reminders_sent where at < ?1`).bind(daysAgo(60, now)),
+    db.prepare(`delete from nudges where last_at < ?1`).bind(daysAgo(90, now)),
     db.prepare(`delete from follow_ups where status in ('done','answered') and remind_at < ?1`).bind(daysAgo(30, now)),
     db.prepare(`delete from social_pending where expires_at < ?1`).bind(n),
     db.prepare(`delete from mail_log where at < ?1`).bind(daysAgo(90, now)),

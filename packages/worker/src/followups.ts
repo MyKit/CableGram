@@ -17,7 +17,9 @@ const NOT_AUTOMATIC = `${noTagSql('x', 'auto')} and ${noTagSql('x', 'workflow')}
  * SQL: `x` answers `m`. Two people share one ongoing conversation, so a reply to another message, a promise or a sealed
  * round must not make an open question disappear.
  */
-const ANSWERS = `${NOT_AUTOMATIC} and (x.in_reply_to is null or x.in_reply_to = m.id) and ${noTagSql('x', 'commitment')} and ${noTagSql('x', 'round')}`;
+export const ANSWERS = `${NOT_AUTOMATIC} and (x.in_reply_to is null or x.in_reply_to = m.id) and ${noTagSql('x', 'commitment')} and ${noTagSql('x', 'round')}`;
+/** SQL: nudged (src/nudge.ts) after the person had put the message aside. */
+export const NUDGED_AGAIN = `(g.last_at is not null and g.last_at > coalesce(r.updated_at, ''))`;
 const NOT_BLOCKED = `not exists (select 1 from contacts b where b.owner_id = ?1 and b.contact_id = m.sender_id and b.status = 'blocked')`;
 
 export const FollowUpInput = z.object({
@@ -87,13 +89,13 @@ export async function once(db: D1Database, kind: string, ref: string, participan
 
 /** Everything that needs a decision from this person, most urgent first. */
 export async function waitingOn(db: D1Database, me: Me) {
-  const rows = (await db.prepare(`select m.id, m.thread_id, m.intent, m.body, m.items, m.deadline, m.created_at, m.metadata, t.subject, p.handle as sender, c.status as rel, rd.id as round_id
+  const rows = (await db.prepare(`select m.id, m.thread_id, m.intent, m.body, m.items, m.deadline, m.created_at, m.metadata, t.subject, p.handle as sender, c.status as rel, rd.id as round_id, g.n as nudges, g.last_at as nudged_at
       from messages m join threads t on t.id = m.thread_id and t.status = 'open' join thread_participants tp on tp.thread_id = m.thread_id and tp.participant_id = ?1 join participants p on p.id = m.sender_id
-      left join contacts c on c.owner_id = ?1 and c.contact_id = m.sender_id left join receipts r on r.message_id = m.id and r.participant_id = ?1
+      left join contacts c on c.owner_id = ?1 and c.contact_id = m.sender_id left join receipts r on r.message_id = m.id and r.participant_id = ?1 left join nudges g on g.message_id = m.id and g.to_id = ?1
       left join rounds rd on rd.id = ${tagSql('m', 'round')} and rd.thread_id = m.thread_id and rd.organiser = m.sender_id
-    where m.sender_id <> ?1 and m.id > tp.since_id and (rd.id is null or (rd.status = 'open' and rd.closes_at > ?2 and not exists (select 1 from round_entries e where e.round_id = rd.id and e.participant_id = ?1))) and (m.intent in ('ask','propose','counter','needs_info','needs_human') or m.deadline is not null) and coalesce(r.state,'') <> 'handled' and ${NOT_BLOCKED}
+    where m.sender_id <> ?1 and m.id > tp.since_id and (rd.id is null or (rd.status = 'open' and rd.closes_at > ?2 and not exists (select 1 from round_entries e where e.round_id = rd.id and e.participant_id = ?1))) and (m.intent in ('ask','propose','counter','needs_info','needs_human') or m.deadline is not null or g.n > 0) and (coalesce(r.state,'') <> 'handled' or ${NUDGED_AGAIN}) and ${NOT_BLOCKED}
       and not exists (select 1 from messages x where x.thread_id = m.thread_id and x.id > m.id and x.sender_id = ?1 and ${ANSWERS})
-    order by m.deadline is null, m.deadline, m.id desc limit 100`).bind(me.id, nowIso()).all<any>()).results;
+    order by m.deadline is null, m.deadline, g.last_at is null, m.id desc limit 100`).bind(me.id, nowIso()).all<any>()).results;
   const last = me.account_id ? await db.prepare(`select at, body from summaries where account_id = ?1 and at > ?2 order by id desc limit 1`).bind(me.account_id, new Date(Date.now() - 7 * 86400_000).toISOString()).first<{ at: string; body: string }>() : null;
   const asked = parseJson<{ waiting_on_master?: any[] }>(last?.body, {}).waiting_on_master ?? [];
   const now = nowIso();
@@ -101,6 +103,8 @@ export async function waitingOn(db: D1Database, me: Me) {
     const meta = parseJson<Record<string, unknown>>(r.metadata, {});
     return {
       message_id: Number(r.id), thread_id: r.thread_id as string, from: r.sender as string, approved: r.rel === 'allowed', intent: r.intent as string, deadline: r.deadline as string | null, overdue: !!r.deadline && r.deadline < now, at: r.created_at as string,
+      /** They asked again with a nudge. */
+      nudged: r.nudges ? { times: Number(r.nudges), at: r.nudged_at as string } : undefined,
       booking_id: typeof tag(meta, 'booking') === 'string' ? tag(meta, 'booking') : undefined,
       /** A sealed round: answer it through the round, never in the conversation, where everyone would see it. */
       round_id: (r.round_id ?? undefined) as string | undefined,

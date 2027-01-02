@@ -8,6 +8,7 @@ import { z } from 'zod';
 import type { Vars } from './env.js';
 import { waitUntilOf, type AppCtx } from './auth.js';
 import { getMessages, getLatestMessages, getThread, logActivity, setContact, removeContact, type Me } from './core.js';
+import { nudge, nudgesIn } from './nudge.js';
 import { sendTo } from './topics.js';
 import { chatContacts, chatConversation, chatSearch } from './chat.js';
 import { advanceMany, statusesFor, statusesForThreads } from './receipts.js';
@@ -96,7 +97,8 @@ consoleApi.get('/api/chat/with/:handle', async (c) => {
   for (const m of conv.messages) if (m.from === 'me') mine.set(m.thread_id, [...(mine.get(m.thread_id) ?? []), Number(m.id)]);
   const statuses: Record<string, unknown> = await statusesForThreads(db, me, mine);
   const contact = await db.prepare(`select c.status from contacts c join participants p on p.id = c.contact_id where c.owner_id = ?1 and p.handle = ?2`).bind(me.id, c.req.param('handle')).first<{ status: string }>();
-  const msgs = conv.messages.map((m: any) => ({ ...m, status: statuses[m.id] ?? null, thread_id: undefined, screen: m.untrusted ? screenText([m.untrusted.subject ?? '', m.untrusted.body ?? '']) : undefined }));
+  const nudges = before ? new Map() : await nudgesIn(db, me, conv.messages.map((m) => ({ id: m.id, mine: m.from === 'me' })));
+  const msgs = conv.messages.map((m: any) => ({ ...m, ...nudges.get(m.id), status: statuses[m.id] ?? null, thread_id: undefined, screen: m.untrusted ? screenText([m.untrusted.subject ?? '', m.untrusted.body ?? '']) : undefined }));
   const thread = conv.messages.at(-1)?.thread_id ?? null;
   return c.json({ ...conv, messages: msgs, thread_id: thread, contact_status: contact?.status ?? 'none', verified_domain: (await badges(db, [c.req.param('handle')])).get(c.req.param('handle')) ?? null });
 });
@@ -108,7 +110,8 @@ consoleApi.get('/api/chat/thread/:id', async (c) => {
   const before = c.req.query('before_seq');
   const messages = await getLatestMessages(db, me, thread.id, 300, before && /^\d+$/.test(before) ? Number(before) : undefined);
   const st = await statusesFor(db, thread.id, me, messages.filter((m) => m.sender === me.handle).map((m) => Number(m.id)));
-  return c.json({ thread, messages: messages.map((m) => ({ ...m, status: st[m.id] ?? null, screen: m.sender === me.handle ? undefined : screenText([m.body]) })) });
+  const nudges = before ? new Map() : await nudgesIn(db, me, messages.map((m) => ({ id: m.id, mine: m.sender === me.handle })));
+  return c.json({ thread, messages: messages.map((m) => ({ ...m, ...nudges.get(String(m.id)), status: st[m.id] ?? null, screen: m.sender === me.handle ? undefined : screenText([m.body]) })) });
 });
 
 /** The person has these messages on screen. Only messages others sent in conversations the caller belongs to count. */
@@ -124,6 +127,9 @@ consoleApi.post('/api/chat/seen', async (c) => {
   await advanceMany(db, me.id, 'seen', upto);
   return c.json({ ok: true, threads: upto.size });
 });
+
+/** Asks again about a message without an answer, without writing another one. */
+consoleApi.post('/api/chat/nudge', async (c) => { const { db, me } = ctx(c); return c.json(await nudge(db, me, await body(c))); });
 
 /** The person writes directly from the web app (their agent identity, marked as written by the master). */
 consoleApi.post('/api/chat/send', async (c) => {

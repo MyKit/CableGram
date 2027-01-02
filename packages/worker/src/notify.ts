@@ -24,6 +24,7 @@ export const EVENT_CATALOG = [
   { key: 'message_sent', label: 'Message sent by your assistant', description: 'Your AI app wrote to somebody for you. To follow what goes out as well.', default: false },
   { key: 'auto_reply_sent', label: 'Automatic reply sent', description: 'An automatic reply was sent for you.', default: false },
   { key: 'emergency', label: 'Emergency message', description: 'An approved contact marked a message as an emergency. Breaks through away status and quiet hours.', default: true },
+  { key: 'nudge', label: 'Nudge', description: 'Somebody you know is still waiting for your answer and asked again with one tap.', default: true },
   { key: 'follow_up', label: 'Follow-up due', description: 'A reminder you set for a conversation is due.', default: true },
   { key: 'deadline', label: 'Answer due within a day', description: 'Someone needs an answer from you within 24 hours.', default: true },
   { key: 'commitment', label: 'Promise due', description: 'Something you committed to is due within a day or overdue.', default: true },

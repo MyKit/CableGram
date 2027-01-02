@@ -16,6 +16,7 @@ import { loadEmailPrefs, saveEmailPrefs } from './digest.js';
 import { checkDomain, claimDomain, domainOf, removeDomain } from './domains.js';
 import { isEmailVerified } from './account.js';
 import type { Vars } from './env.js';
+import { unanswered } from './nudge.js';
 import { closeFollowUp, createFollowUp, listFollowUps, waitingOn } from './followups.js';
 import { parsePaste, pasteInbox } from './paste.js';
 import { closeRound, listRounds, openRound, submitEntry, viewRound } from './rounds.js';
@@ -33,6 +34,8 @@ extrasApi.get('/api/waiting', async (c) => {
   const { db, me } = ctx(c);
   return c.json({ ...(await waitingOn(db, me)), requests: (await countRequests(db, me.id)) + (await countRoomRequests(db, me)), commitments: await listCommitments(db, me), planned: (await listFollowUps(db, me)).filter((f) => f.status === 'pending') });
 });
+/** The other way round: what I asked and nobody has answered. */
+extrasApi.get('/api/waiting/others', async (c) => { const { db, me } = ctx(c); return c.json({ messages: await unanswered(db, me) }); });
 extrasApi.post('/api/waiting/:id{[0-9]+}/reply', async (c) => {
   const { db, me } = ctx(c), id = Number(c.req.param('id'));
   const b = z.object({ body: z.string().trim().min(1).max(20_000), intent: z.enum(['answer', 'info', 'accept', 'reject', 'counter']).default('answer'), idempotency_key: z.string().max(100).optional() }).parse(await body(c));

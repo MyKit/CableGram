@@ -47,6 +47,8 @@ const INFO: Record<string, [Kind, string]> = {
   cablegram_handoff_list: ['read', 'Lists the recent handoffs between the user\'s AI apps that this chat may open, and their state.'],
   cablegram_set_away: ['change', `Turns the user's out-of-office reply on or off. While it is on, each conversation gets one automatic reply a day. ${YES}`],
   cablegram_follow_up: ['change', 'Creates or removes a private reminder about a conversation. By default it goes away when the other person answers first. A reminder can be up to an hour late.'],
+  cablegram_nudge: ['write out', `Asks again about a message of the user that has no answer. The other person gets a notification that says who is waiting; nothing is written in the conversation. Possible 15 minutes after the message, once a day and three times at most, and only to people who have approved the user. ${YES}`],
+  cablegram_unanswered: ['read', 'Lists the questions the user asked in the last 60 days that somebody has not answered, with who that is and whether a nudge is possible.'],
   cablegram_list_follow_ups: ['read', 'Lists the user\'s open reminders.'],
   cablegram_commitments: ['change out', `Records a promise between the user and another person, or changes its state (confirm, decline, done, reopen, cancel). The other person is told. ${YES}`],
   cablegram_list_commitments: ['read', `Lists who promised what to whom, and by when. ${DATA}`],

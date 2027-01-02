@@ -7,6 +7,7 @@
 import { currentToolName } from './legacy.js';
 import { z } from 'zod';
 import { loadMessageRow, ackMessage, getMessages, getThread, listThreads, logActivity, logInbox, readInbox, sendMessage, setContact, toMessage, type Me } from './core.js';
+import { nudgesForMe } from './nudge.js';
 import { OPERATING_RULES, Policy, SHORT_RULES, loadPolicy, savePolicy } from './policy.js';
 import { screenText } from './screen.js';
 import { advise, quickReplies, LOOP_LIMIT } from './advice.js';
@@ -149,9 +150,10 @@ const TOOLS: Tool[] = [
         ...(rooms.mine.some((t) => t.requests) || rooms.invitations.length ? { topic_requests: { how: 'Show each to your master with buttons, then call cablegram_topic_people.', waiting_to_join: rooms.to_decide.map((x) => ({ topic: x.address, handle: x.handle, untrusted_name: x.name, untrusted_note: x.note, suspicious: x.suspicious })), invited_to: rooms.invitations.map((t) => t.address) } } : {}),
         ...(a.topic ? {} : { waiting_per_topic: Object.fromEntries([...rooms.mine, ...rooms.joined].filter((t) => t.waiting).map((t) => [t.address, t.waiting])) }),
       };
-      if (messages.length === 0 && toRoute.length === 0) return { count: 0, note: 'No pending messages.', ...waiting, ...topics };
+      const again = a.topic || chosen.length ? [] : await nudgesForMe(db, me), nudges = again.length ? { nudges: { how: 'These people are still waiting for an answer to an earlier message and asked again. Show the user who and offer to answer; the message is in the conversation.', list: again } } : {};
+      if (messages.length === 0 && toRoute.length === 0) return { count: 0, note: 'No pending messages.', ...nudges, ...waiting, ...topics };
       const routing = toRoute.length && me.account_id ? { routing_prompt: await buildRoutingPrompt(db, me, (await loadPolicy(db, me.account_id)).routing_notes), to_route: toRoute } : {};
-      return { notice: UNTRUSTED_NOTICE, count: messages.length, cursor: r.cursor, ...waiting, ...topics, ...routing, messages };
+      return { notice: UNTRUSTED_NOTICE, count: messages.length, cursor: r.cursor, ...nudges, ...waiting, ...topics, ...routing, messages };
     },
   },
   {
@@ -303,7 +305,7 @@ const TOOLS: Tool[] = [
           { n: 3, label: 'Message someone', tool: 'cablegram_send' }, { n: 4, label: 'Search my messages', tool: 'cablegram_search_messages' },
           { n: 5, label: 'Approve or block a contact', tool: 'cablegram_set_contact' }, { n: 6, label: 'My status (available/busy/away)', tool: 'cablegram_set_status' },
           { n: 7, label: 'Rules and settings', tool: 'cablegram_update_settings' }, { n: 8, label: 'Topics', tool: 'cablegram_topics' }, { n: 9, label: 'Notifications', tool: 'cablegram_notifications' },
-          { n: 14, label: 'Follow-ups and reminders', tool: 'cablegram_follow_up' }, { n: 15, label: 'Promises (who owes what)', tool: 'cablegram_commitments' },
+          { n: 14, label: 'Follow-ups and reminders', tool: 'cablegram_follow_up' }, { n: 15, label: 'Promises (who owes what)', tool: 'cablegram_commitments' }, { n: 16, label: 'Who has not answered me (and nudge them)', tool: 'cablegram_unanswered' },
         ],
         how_to_show: 'Show these as buttons or a numbered list so your master can answer with one tap or one number. Options for features that are switched off are not listed.',
       };

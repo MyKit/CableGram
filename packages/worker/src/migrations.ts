@@ -155,6 +155,14 @@ export const MIGRATIONS: Migration[] = [
       `create index if not exists handoffs_chat on handoffs (to_chat_id) where to_chat_id is not null`,
     ],
   },
+  {
+    // Asking again about a message without an answer (src/nudge.ts).
+    version: 23, name: 'nudges', sql: [
+      `create table if not exists nudges (message_id integer not null, to_id text not null, from_id text not null, n integer not null default 1, first_at text not null, last_at text not null, primary key (message_id, to_id))`,
+      `create index if not exists nudges_to on nudges (to_id, last_at)`,
+      `create index if not exists nudges_from on nudges (from_id)`,
+    ],
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

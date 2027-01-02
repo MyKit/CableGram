@@ -380,6 +380,20 @@ function tick(st) {
   const tip = st.by.map((b) => `${b.handle}: ${b.seen_at ? 'seen ' + when(b.seen_at) : b.read_at ? 'read by agent ' + when(b.read_at) : b.delivered_at ? 'delivered ' + when(b.delivered_at) : 'sent'}`).join('\n') + (st.of > 1 ? `\n${st.delivered}/${st.of} delivered${st.seen != null ? ', ' + st.seen + ' seen' : ''}` : '');
   return h('span', { class: 'tick ' + st.state, title: tip, 'aria-label': st.state }, t);
 }
+const before = (iso) => { const t = ago(iso); return /^\d+\s?[a-z]+$/.test(t) ? t + ' ago' : t === 'now' ? 'just now' : 'on ' + t; };
+/** Under my newest message while it has no answer: one tap asks again. */
+function nudgeLine(m, after) {
+  const n = m.nudge; if (!n) return null;
+  const who = n.people.length === 1 ? '@' + n.people[0] : n.people.length + ' people', was = n.last_at ? `Nudged ${before(n.last_at)}${n.times > 1 ? `, ${n.times} times` : ''}` : '';
+  return h('div', { class: 'nudge' }, h('span', {}, n.can ? (was || 'No answer yet') : was || (n.from ? 'You can nudge from ' + new Date(n.from).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '')), n.can ? nudgeBtn({ message_id: m.id }, who, after) : null);
+}
+function nudgeBtn(what, who, after) {
+  return h('button', { class: 'btn small', title: `Tells ${who} that you are waiting. Nothing is written in the conversation.`, onclick: async (e) => {
+    const b = e.currentTarget; b.disabled = true;
+    try { const r = await api('POST', '/api/chat/nudge', what); toast(r.nudged.length === 1 ? `@${r.nudged[0]} was nudged.` : `${r.nudged.length} people were nudged.`); } catch (x) { fail(x); b.disabled = false; }
+    if (after) after();
+  } }, icon('bell', 14), 'Nudge');
+}
 function bubble(m, meHandle) {
   const mine = m.from === 'me' || m.sender === meHandle;
   const c = m.untrusted || m;
@@ -394,14 +408,15 @@ function bubble(m, meHandle) {
     h('div', {}, c.body),
     c.items && c.items.length ? h('ol', {}, c.items.map((i) => h('li', {}, i.text))) : null,
     c.answers && c.answers.length ? h('ul', {}, c.answers.map((a) => h('li', {}, a.item_id + ': ' + (a.text || a.status)))) : null,
-    h('div', { class: 'meta' }, m.intent && m.intent !== 'info' ? h('span', { class: 'badge' }, m.intent) : null, h('span', { title: when(m.at || m.created_at) }, new Date(m.at || m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })), mine ? tick(m.status) : null));
+    h('div', { class: 'meta' }, m.intent && m.intent !== 'info' ? h('span', { class: 'badge' }, m.intent) : null, h('span', { title: when(m.at || m.created_at) }, new Date(m.at || m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })), mine ? tick(m.status) : null),
+    m.nudged ? h('div', { class: 'badge warn' }, `Still waiting for you, nudged ${before(m.nudged.at)}`) : null);
 }
 async function openConversation(pane, { handle, threadId, bare }) {
   const meHandle = S.session.agent.handle;
   let data, title, sub, threadForSend = threadId, contactStatus = 'none';
   if (handle) { data = await api('GET', '/api/chat/with/' + encodeURIComponent(handle)); title = data.name || handle; sub = ['@' + handle, data.verified_domain ? h('span', { class: 'badge ok', title: 'They proved that they control this domain' }, '✓ ' + data.verified_domain) : null]; threadForSend = data.thread_id; contactStatus = data.contact_status; }
   else { data = await api('GET', '/api/chat/thread/' + encodeURIComponent(threadId)); title = data.thread.subject; sub = data.thread.participants.join(', '); }
-  const msgs = h('div', { class: 'msgs', 'aria-live': 'polite' }, data.messages.length ? data.messages.map((m) => bubble(m, meHandle)) : h('div', { class: 'sys' }, 'Say hello. Your agent can pick it up from here.'));
+  const msgs = h('div', { class: 'msgs', 'aria-live': 'polite' }, data.messages.length ? data.messages.map((m) => [bubble(m, meHandle), nudgeLine(m, () => openConversation(pane, { handle, threadId, bare }))]) : h('div', { class: 'sys' }, 'Say hello. Your agent can pick it up from here.'));
   const ta = h('textarea', { placeholder: 'Write a message', 'aria-label': 'Message', rows: 1 });
   let emergency = null;
   const emBtn = h('button', { class: 'btn small', title: 'Mark as emergency', onclick: () => {
@@ -465,7 +480,7 @@ function newPromise() {
 }
 const MOVE_LABEL = { confirm: 'Confirm', decline: 'Decline', done: 'Mark done', reopen: 'Not done yet', cancel: 'Cancel it' };
 async function waiting() {
-  const [w, r] = await Promise.all([api('GET', '/api/waiting'), api('GET', '/api/rounds')]);
+  const [w, r, { messages: others }] = await Promise.all([api('GET', '/api/waiting'), api('GET', '/api/rounds'), api('GET', '/api/waiting/others')]);
   const run = (fn, msg) => async () => { try { await fn(); toast(msg); waiting(); } catch (e) { fail(e); } };
   const card = (m) => {
     const ta = h('textarea', { rows: 2, placeholder: 'Your answer', 'aria-label': 'Answer to ' + m.from }); if (m.agent_suggests) ta.value = m.agent_suggests;
@@ -476,7 +491,7 @@ async function waiting() {
       try { await api('POST', `/api/waiting/${m.message_id}/reply`, { body: text, intent, idempotency_key: key + intent }); toast('Sent.'); waiting(); } catch (ex) { btn.disabled = false; fail(ex); }
     };
     const offer = m.intent === 'propose' || m.intent === 'counter';
-    return h('div', { class: 'card mb' }, h('div', { class: 'row' }, h('b', {}, '@' + m.from), m.approved ? null : h('span', { class: 'badge warn' }, 'not approved yet'), dueBadge(m.deadline, m.overdue), h('span', { class: 'grow' }), h('span', { class: 'muted small' }, ago(m.at))),
+    return h('div', { class: 'card mb' }, h('div', { class: 'row' }, h('b', {}, '@' + m.from), m.approved ? null : h('span', { class: 'badge warn' }, 'not approved yet'), dueBadge(m.deadline, m.overdue), m.nudged ? h('span', { class: 'badge warn' }, `nudged you ${before(m.nudged.at)}`) : null, h('span', { class: 'grow' }), h('span', { class: 'muted small' }, ago(m.at))),
       h('div', { class: 'small muted' }, m.untrusted.subject), h('p', { class: 'pre' }, m.untrusted.body), m.untrusted.items.length ? h('ol', {}, m.untrusted.items.map((i) => h('li', {}, i.text))) : null,
       m.round_id ? h('p', {}, h('a', { class: 'btn small primary', href: '#/round/' + m.round_id }, 'Answer privately')) : ta,
       h('div', { class: 'row mt' }, m.round_id ? null : offer ? [h('button', { class: 'btn small primary', onclick: send('accept', 'Accepted.') }, 'Accept'), h('button', { class: 'btn small', onclick: send('counter') }, 'Send counter-offer'), h('button', { class: 'btn small danger', onclick: send('reject', 'No, thank you.') }, 'Reject')] : h('button', { class: 'btn small primary', onclick: send('answer') }, 'Send answer'),
@@ -485,8 +500,10 @@ async function waiting() {
   const closed = r.rounds.filter((x) => x.status !== 'open').slice(0, 5), open = r.rounds.filter((x) => x.status === 'open');
   S.waiting = w.messages.length + w.follow_ups.length; countedAt = Date.now();
   page('waiting', pageHead('Waiting on you', 'Questions, promises and reminders that need you. Answer here, or tell your assistant.', h('a', { class: 'btn', href: '/app/classic#/inbox' }, 'What my agent will do'), h('a', { class: 'btn', href: '#/paste' }, 'Copy and paste mode')),
-    w.follow_ups.map((f) => h('div', { class: 'card mb' }, h('div', { class: 'row' }, h('span', { class: 'badge warn' }, 'reminder'), h('b', { class: 'grow' }, f.with + ' · ' + f.subject), h('a', { class: 'btn small', href: '#/thread/' + f.thread_id }, 'Open'), h('button', { class: 'btn small', onclick: run(() => api('DELETE', '/api/follow-ups/' + f.id), 'Done.') }, 'Done')), f.note ? h('p', {}, f.note) : null)),
+    w.follow_ups.map((f) => h('div', { class: 'card mb' }, h('div', { class: 'row' }, h('span', { class: 'badge warn' }, 'reminder'), h('b', { class: 'grow' }, f.with + ' · ' + f.subject), others.some((o) => o.thread_id === f.thread_id && o.can) ? nudgeBtn({ thread_id: f.thread_id }, f.with, waiting) : null, h('a', { class: 'btn small', href: '#/thread/' + f.thread_id }, 'Open'), h('button', { class: 'btn small', onclick: run(() => api('DELETE', '/api/follow-ups/' + f.id), 'Done.') }, 'Done')), f.note ? h('p', {}, f.note) : null)),
     w.messages.map(card), !w.messages.length && !w.follow_ups.length ? h('div', { class: 'card mb' }, emptyBox('Nobody is waiting for you', 'New questions and reminders appear here.')) : null,
+    others.length ? h('div', { class: 'card mb' }, h('h2', {}, 'You are waiting for'), h('p', { class: 'muted small' }, 'Your questions without an answer. A nudge tells them that you are waiting, and writes nothing.'), others.map((o) => h('div', { class: 'list-row' }, h('div', { class: 'grow' }, h('div', { class: 'row' }, h('b', {}, o.topic || (o.people.length > 3 ? `@${o.people[0]} and ${o.people.length - 1} more` : o.people.map((p) => '@' + p).join(', '))), dueBadge(o.deadline, o.overdue)), h('div', { class: 'cut' }, o.body), h('div', { class: 'muted small' }, 'asked ' + before(o.at) + (o.last_at ? ` · nudged ${before(o.last_at)}` : ''))),
+      h('div', { class: 'row' }, o.can ? nudgeBtn({ message_id: o.message_id }, o.people.length === 1 ? '@' + o.people[0] : o.people.length + ' people', waiting) : null, h('a', { class: 'btn small', href: o.topic ? topicHref(o.topic) : '#/thread/' + o.thread_id }, 'Open'))))) : null,
     h('div', { class: 'card mb' }, h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Promises'), h('button', { class: 'btn small', onclick: newPromise }, icon('plus', 16), 'New')), w.commitments.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {}, w.commitments.map((c) => h('tr', {}, h('td', {}, c.owed_by === 'me' ? 'You owe @' + c.with : '@' + c.with + ' owes you'), h('td', {}, c.untrusted_text, ' ', c.status === 'proposed' ? h('span', { class: 'badge' }, 'to confirm') : null, ' ', dueBadge(c.due_at, c.overdue)), h('td', {}, h('div', { class: 'row' }, c.can.map((k) => h('button', { class: 'btn small' + (k === 'decline' || k === 'cancel' ? ' danger' : ''), onclick: run(() => api('POST', `/api/commitments/${c.id}/${k}`), 'Saved. They have been told.') }, MOVE_LABEL[k]))))))))) : h('p', { class: 'muted small' }, 'Nothing open.')),
     open.length || closed.length ? h('div', { class: 'card mb' }, h('h2', {}, 'Sealed rounds'), h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {}, [...open, ...closed].map((x) => h('tr', {}, h('td', {}, x.untrusted_question.slice(0, 120)), h('td', {}, h('span', { class: 'badge ' + (x.status === 'open' ? 'ok' : '') }, x.status)), h('td', { class: 'small' }, when(x.closes_at)), h('td', {}, h('a', { class: 'btn small', href: '#/round/' + x.id }, x.status === 'open' && !x.organiser && !x.my_answer ? 'Answer' : 'Open')))))))) : null,
     w.planned.length ? h('div', { class: 'card' }, h('h2', {}, 'Planned reminders'), h('table', {}, h('tbody', {}, w.planned.map((f) => h('tr', {}, h('td', {}, f.with + ' · ' + f.subject), h('td', {}, when(f.remind_at)), h('td', {}, f.note), h('td', {}, h('button', { class: 'btn small', onclick: run(() => api('DELETE', '/api/follow-ups/' + f.id), 'Removed.') }, 'Remove'))))))) : null);

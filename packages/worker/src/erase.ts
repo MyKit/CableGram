@@ -57,6 +57,7 @@ export async function eraseAccount(db: D1Database, accountId: string) {
     db.prepare(`delete from oauth_codes where account_id = ?1`).bind(accountId),
     db.prepare(`delete from follow_ups where account_id = ?1`).bind(accountId),
     db.prepare(`delete from reminders_sent where participant_id = ?1`).bind(id),
+    db.prepare(`delete from nudges where from_id = ?1 or to_id = ?1`).bind(id),
     db.prepare(`delete from email_prefs where account_id = ?1`).bind(accountId),
     db.prepare(`delete from mail_log where account_id = ?1 or to_email = (select email from accounts where id = ?1)`).bind(accountId),
     db.prepare(`delete from mail_optout where account_id = ?1`).bind(accountId),
