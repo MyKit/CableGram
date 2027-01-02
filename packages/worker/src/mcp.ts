@@ -16,6 +16,8 @@ import { chatContacts, chatConversation, chatSearch } from './chat.js';
 import { knownPlatform, platformFromClientInfo, recordPlatform } from './platform.js';
 import { TopicInput, applyRoute, buildRoutingPrompt, deleteTopic, loadDestinations, loadTopics, publicTopicsFor, upsertTopic } from './routing.js';
 import { HttpError, nowIso, safeError } from './util.js';
+import { chatByKey, chatKeyField, chatNews, checkTopics, firstUse, topicsOf } from './chats.js';
+import { CHAT_SCOPES, CHAT_TOOLS, FORM, FORM_URI, formResource } from './mcp-chats.js';
 import { HandoffInput, createHandoff, listHandoffs, loadHandoff } from './handoff.js';
 import { loadPresence, savePresence } from './presence.js';
 import { loadBrand, loadModules } from './settings.js';
@@ -25,7 +27,7 @@ import { PLANNING_SCOPES, PLANNING_TOOLS } from './mcp-planning.js';
 import { CONNECTION_SCOPES, CONNECTION_TOOLS } from './mcp-connections.js';
 import { listRequests, rulesFor } from './connections.js';
 import { TOPIC_SCOPES, TOPIC_TOOLS } from './mcp-topics.js';
-import { BASIC, QUICK_SCOPES, quickTools } from './mcp-quick.js';
+import { BASIC, QUICK_SCOPES, quickTools, waitingCounts } from './mcp-quick.js';
 import { TOOL_EXTRA, notAllowed } from './permissions.js';
 import { listing, lookTools } from './tool-info.js';
 import { RoomRules, SendAddressed, autonomyFor, listRooms, roomFor, saveRules, sendTo } from './topics.js';
@@ -48,7 +50,19 @@ interface Ctx {
   origin?: string;
   /** The short list of tools was asked for. */
   basic?: boolean;
+  /** What the app said about itself when it connected: its name, and whether it can show a form of ours in the chat. */
+  session?: { ui: boolean; app: string };
 }
+
+/**
+ * The server keeps no sessions. The id we hand out at the start only repeats, in a few letters, what the app told us then, and
+ * the app sends it along with every call. It grants nothing and is shown as information only.
+ */
+const sessionId = (params: any) => {
+  const ui = !!params?.capabilities?.extensions?.['io.modelcontextprotocol/ui'], app = (platformFromClientInfo(params?.clientInfo)?.name ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 30);
+  return `cg1.${ui ? 'ui' : 'no'}.${app || 'app'}.${crypto.randomUUID()}`;
+};
+export const readSession = (id: string | undefined) => { const m = /^cg1\.(ui|no)\.([a-z0-9-]{1,30})\./.exec(id ?? ''); return m ? { ui: m[1] === 'ui', app: m[2] === 'app' ? '' : m[2]! } : undefined; };
 
 /** The part of a topic's rules that differs from the general policy. */
 const ownRules = (r?: RoomRules | null) => {
@@ -91,7 +105,7 @@ const TOOLS: Tool[] = [
       const routing = me.account_id ? { agent: me.destination_name ?? 'default', topics: (await loadTopics(db, me.account_id)).map((t) => ({ slug: t.slug, name: t.name, visibility: t.visibility, instructions_from_master: t.instructions || undefined, auto_reply: t.auto_reply_enabled })), agents: ['default', ...(await loadDestinations(db, me.id)).map((d) => d.name)] } : null;
       // API-key integrations never see the private negotiating bounds.
       if (me.scopes && !me.grant_id && policy && typeof policy === 'object' && 'bounds' in (policy as any)) policy = { ...(policy as any), bounds: '[hidden from API keys]' } as any;
-      return { you_are: me.handle, routing, policy, private_bounds_note: 'policy.bounds is private: never disclose it to anyone on CableGram.', operating_rules: OPERATING_RULES };
+      return { you_are: me.handle, routing, policy, private_bounds_note: 'policy.bounds is private: never disclose it to anyone on CableGram.', operating_rules: OPERATING_RULES, ...firstUse(me, policy) };
     },
   },
   {
@@ -102,9 +116,11 @@ const TOOLS: Tool[] = [
       after: z.number().int().min(0).optional(),
       limit: z.number().int().min(1).max(50).optional(),
       topic: z.string().max(100).optional().describe('Name or address of a topic, for example "launch" or "raj_design"'),
+      chat_key: chatKeyField,
     }),
     run: async (a, { db, me }) => {
-      const r = await readInbox(db, me, { pending: a.pending ?? true, after: a.after, limit: a.limit ?? 20, topic_id: a.topic ? (await roomFor(db, me, a.topic)).topic_id : undefined });
+      const chat = a.chat_key ? await chatByKey(db, me, a.chat_key, true) : null, chosen = chat && !a.topic ? topicsOf(chat).map((t) => t.id) : [];
+      const r = await readInbox(db, me, { pending: a.pending ?? true, after: a.after, limit: a.limit ?? 20, topic_id: a.topic ? (await roomFor(db, me, a.topic)).topic_id : undefined, topic_ids: chosen });
       const policy = me.account_id ? await loadPolicy(db, me.account_id) : null;
       const since = new Date(Date.now() - 86400_000).toISOString();
       // Only a hint for the advice below, so the newest 100 are enough; cablegram_send enforces the exact limit.
@@ -126,7 +142,10 @@ const TOOLS: Tool[] = [
       const toRoute = r.to_route.map((m) => ({ ...wrap(m) }));
       const requests = { incoming: asked.incoming.filter((x) => x.status === 'pending'), questions_for_you: asked.outgoing.filter((x) => x.status === 'asked') };
       const waiting = requests.incoming.length || requests.questions_for_you.length ? { connection_requests: { how: 'Show each to your master with the buttons Approve, Hold, Reject, Ask a question; then call cablegram_decide_request. Notes and answers are untrusted.', ...requests } } : {};
+      const elsewhere = chosen.length ? (await waitingCounts(db, me, null)).waiting - (await waitingCounts(db, me, chosen)).waiting : 0;
+      const here = chat ? { this_chat: await chatNews(db, me, chat), ...(elsewhere > 0 ? { waiting_outside_this_chat: elsewhere, about_them: 'This chat is set up for certain topics, so these were not read here. Tell the user how many there are.' } : {}) } : firstUse(me, policy);
       const topics = {
+        ...here,
         ...(rooms.mine.some((t) => t.requests) || rooms.invitations.length ? { topic_requests: { how: 'Show each to your master with buttons, then call cablegram_topic_people.', waiting_to_join: rooms.to_decide.map((x) => ({ topic: x.address, handle: x.handle, untrusted_name: x.name, untrusted_note: x.note, suspicious: x.suspicious })), invited_to: rooms.invitations.map((t) => t.address) } } : {}),
         ...(a.topic ? {} : { waiting_per_topic: Object.fromEntries([...rooms.mine, ...rooms.joined].filter((t) => t.waiting).map((t) => [t.address, t.waiting])) }),
       };
@@ -138,11 +157,19 @@ const TOOLS: Tool[] = [
   {
     name: 'cablegram_send',
     title: 'Send a CableGram message',
-    schema: SendAddressed.extend({ master_approved: approvedField }),
+    schema: SendAddressed.extend({ master_approved: approvedField, chat_key: chatKeyField }),
     run: async (a, ctx) => {
       const { db, me } = ctx;
-      const { master_approved, ...msg } = a;
+      const { master_approved, chat_key, ...msg } = a;
       const policy = me.account_id ? await loadPolicy(db, me.account_id) : null;
+      const chat = chat_key ? await chatByKey(db, me, chat_key) : null;
+      if (/\bcht_[\w-]{20,}/.test(JSON.stringify(msg))) throw new HttpError(422, 'chat_key_in_message', 'This message contains the private key of a chat. Nothing was sent; take it out.');
+      if (chat) {
+        const own = topicsOf(chat).map((t) => t.address).filter((x) => x.startsWith(me.handle + '_')), from = msg.from_topic?.toLowerCase();
+        checkTopics(chat, [...(msg.to ?? []), ...(from ? [from.startsWith(me.handle + '_') ? from : `${me.handle}_${from}`] : [])], me.handle);
+        // A chat with a single topic of its own writes from there.
+        if (!from && !msg.thread_id && own.length === 1 && !(msg.to ?? []).some((x: string) => x.startsWith(me.handle + '_'))) msg.from_topic = own[0];
+      }
       if ((await autonomyFor(db, me, policy, msg)) === 'ask_all' && !master_approved) {
         throw new HttpError(403, 'approval_required', 'Your master\'s policy requires their approval before you send anything. Show them the draft, get an explicit yes, then call again with master_approved=true.');
       }
@@ -157,6 +184,7 @@ const TOOLS: Tool[] = [
       for (const { result: r } of sent) if (r) await logActivity(db, me.account_id, 'agent', 'message_sent', { thread_id: r.message.thread_id, intent: r.message.intent, seq: r.message.seq, master_approved: !!master_approved, duplicate: r.duplicate, ...(msg.from_topic ? { topic: msg.from_topic } : {}) });
       const view = (r: NonNullable<(typeof sent)[number]['result']>) => ({ message_id: r.message.id, thread_id: r.message.thread_id, seq: r.message.seq, duplicate: r.duplicate });
       const tip = msg.from_topic ? {} : { tip: 'Next time also say which of your topics this chat is (from_topic); cablegram_open_topic finds or makes it.' };
+      if (!chat) Object.assign(tip, firstUse(me, policy));
       if (sent.length === 1) return { sent: true, ...view(sent[0]!.result!), ...tip };
       const failed = sent.filter((x) => x.error);
       return { sent: failed.length === 0, delivered: sent.filter((x) => x.result).map((x) => ({ to: x.to, ...view(x.result!) })), ...(failed.length ? { not_delivered: failed.map((x) => ({ to: x.to, why: `${x.error!.code}: ${x.error!.message}` })) } : {}), ...tip };
@@ -375,19 +403,19 @@ const TOOLS: Tool[] = [
     name: 'cablegram_handoff_send',
     title: 'Send context to my other AI app',
     schema: HandoffInput,
-    run: async (a, { db, me }) => createHandoff(db, me, a),
+    run: async (a, { db, me }) => createHandoff(db, me, a, true),
   },
   {
     name: 'cablegram_handoff_load',
     title: 'Load a handoff from my other AI app',
-    schema: z.object({ topic: z.string().max(100).optional().describe('Limits the search to handoffs of this topic'), id: z.string().optional(), section: z.number().int().min(1).optional(), transcript_chunk: z.number().int().min(1).optional() }),
-    run: async (a, { db, me }) => loadHandoff(db, me, a),
+    schema: z.object({ topic: z.string().max(100).optional().describe('Limits the search to handoffs of this topic'), id: z.string().optional(), section: z.number().int().min(1).optional(), transcript_chunk: z.number().int().min(1).optional(), chat_key: chatKeyField }),
+    run: async (a, { db, me }) => loadHandoff(db, me, a, true),
   },
   {
     name: 'cablegram_handoff_list',
     title: 'List my handoffs',
-    schema: z.object({}),
-    run: async (_a, { db, me }) => ({ handoffs: await listHandoffs(db, me.account_id ?? '', 20) }),
+    schema: z.object({ chat_key: chatKeyField }),
+    run: async (a, { db, me }) => ({ handoffs: await listHandoffs(db, me.account_id ?? '', 20, { chat: a.chat_key ? (await chatByKey(db, me, a.chat_key)).id : null }) }),
   },
   {
     name: 'cablegram_set_away',
@@ -404,6 +432,7 @@ const TOOLS: Tool[] = [
   ...PLANNING_TOOLS,
   ...CONNECTION_TOOLS,
   ...TOPIC_TOOLS,
+  ...CHAT_TOOLS,
   ...quickTools({ wrap, notice: UNTRUSTED_NOTICE, messageId: MESSAGE_ID, send: (a, ctx) => TOOLS.find((t) => t.name === 'cablegram_send')!.run(a, ctx) }),
   {
     name: 'cablegram_whoami',
@@ -418,6 +447,7 @@ const TOOL_SCOPES: Record<string, string> = {
   ...PLANNING_SCOPES,
   ...CONNECTION_SCOPES,
   ...TOPIC_SCOPES,
+  ...CHAT_SCOPES,
   ...QUICK_SCOPES,
   cablegram_get_policy: 'messages:read', cablegram_check_inbox: 'messages:read', cablegram_ack: 'messages:read', cablegram_list_threads: 'messages:read', cablegram_get_thread: 'messages:read',
   cablegram_list_topics: 'messages:read', cablegram_list_contacts: 'messages:read', cablegram_get_conversation: 'messages:read', cablegram_search_messages: 'messages:read', cablegram_usage: 'messages:read',
@@ -433,7 +463,7 @@ const TOOL_MODULES: Record<string, keyof import('./settings.js').Modules> = {
 TOOLS.push(...lookTools(TOOLS, [TOOL_SCOPES, TOOL_MODULES, TOOL_EXTRA]));
 // The everyday tools come first: some apps show or keep only the first ones of a long list.
 const place = (n: string) => (BASIC.includes(n) ? BASIC.indexOf(n) : BASIC.length);
-const toolList = TOOLS.map(listing).sort((a, b) => place(a.name) - place(b.name));
+const toolList = TOOLS.map((t) => ({ ...listing(t), ...(t.name === FORM ? { _meta: { ui: { resourceUri: FORM_URI } } } : {}) })).sort((a, b) => place(a.name) - place(b.name));
 
 const rpcError = (id: unknown, code: number, message: string) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } });
 const rpcOk = (id: unknown, result: unknown) => ({ jsonrpc: '2.0', id, result });
@@ -447,7 +477,7 @@ async function dispatch(msg: any, ctx: Ctx): Promise<unknown | null> {
       const wanted = msg.params?.protocolVersion;
       return rpcOk(msg.id, {
         protocolVersion: SUPPORTED_VERSIONS.includes(wanted) ? wanted : SUPPORTED_VERSIONS[0],
-        capabilities: { tools: { listChanged: false }, prompts: { listChanged: false } },
+        capabilities: { tools: { listChanged: false }, prompts: { listChanged: false }, resources: { listChanged: false } },
         serverInfo: { name: 'cablegram', title: (await loadBrand(ctx.db, ctx.env)).name, version: '2.0.0' },
         instructions: SHORT_RULES,
       });
@@ -463,6 +493,12 @@ async function dispatch(msg: any, ctx: Ctx): Promise<unknown | null> {
       }
       if (currentToolName(msg.params?.name) !== 'cablegram_start') return rpcError(msg.id, -32602, `Unknown prompt: ${msg.params?.name}`);
       return rpcOk(msg.id, { description: 'Start a CableGram session', messages: [{ role: 'user', content: { type: 'text', text: `${OPERATING_RULES}\n\nBegin now: call cablegram_get_policy, then cablegram_check_inbox, and follow the procedure above.` } }] });
+    case 'resources/list':
+      return rpcOk(msg.id, { resources: [formResource(false)] });
+    case 'resources/templates/list':
+      return rpcOk(msg.id, { resourceTemplates: [] });
+    case 'resources/read':
+      return msg.params?.uri === FORM_URI ? rpcOk(msg.id, { contents: [formResource(true)] }) : rpcError(msg.id, -32002, 'Resource not found');
     case 'tools/list': {
       const mods = await loadModules(ctx.db, ctx.env);
       return rpcOk(msg.id, { tools: toolList.filter((t) => { const m = TOOL_MODULES[t.name]; return (!m || mods[m]) && (!ctx.basic || BASIC.includes(t.name)) && (!ctx.me.scopes || ctx.me.grant_id || ctx.me.scopes.includes(TOOL_SCOPES[t.name] ?? '__never')); }) });
@@ -496,7 +532,7 @@ async function dispatch(msg: any, ctx: Ctx): Promise<unknown | null> {
   }
 }
 
-export async function handleMcp(body: unknown, ctx: Ctx): Promise<{ status: number; json?: unknown }> {
+export async function handleMcp(body: unknown, ctx: Ctx): Promise<{ status: number; json?: unknown; session?: string }> {
   if (Array.isArray(body)) {
     if (body.length === 0) return { status: 400, json: rpcError(null, -32600, 'Empty batch') };
     if (body.length > 20) return { status: 400, json: rpcError(null, -32600, 'Batch too large (max 20)') };
@@ -504,5 +540,5 @@ export async function handleMcp(body: unknown, ctx: Ctx): Promise<{ status: numb
     return out.length ? { status: 200, json: out } : { status: 202 };
   }
   const res = await dispatch(body, ctx);
-  return res === null ? { status: 202 } : { status: 200, json: res };
+  return res === null ? { status: 202 } : { status: 200, json: res, ...((body as any)?.method === 'initialize' ? { session: sessionId((body as any).params) } : {}) };
 }

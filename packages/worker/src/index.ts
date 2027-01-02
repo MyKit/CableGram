@@ -7,7 +7,7 @@ import { BADGE, ICON_192, ICON_512, MAIL_LOGO, SHARE } from './images.generated.
 import { agentApi } from './agent-api.js';
 import { authAgent, bearer, waitUntilOf, type AppCtx, clientIp } from './auth.js';
 import { ensureSchema } from './db.js';
-import { handleMcp } from './mcp.js';
+import { handleMcp, readSession } from './mcp.js';
 import { webApi } from './web-api.js';
 import { consoleApi } from './console-api.js';
 import { adminConsole } from './admin-api.js';
@@ -145,7 +145,8 @@ async function mcp(c: AppCtx, token: string | null, viaUrl = false) {
   const body = await c.req.json().catch(() => null);
   if (body === null) return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400);
   if (Array.isArray(body) && body.length > 1 && body.length <= 20) await limitToken(c.env, await sha256Hex(token!), body.length - 1); // the first was counted on arrival
-  const r = await handleMcp(body, { db: c.env.DB, me, waitUntil: waitUntilOf(c), env: c.env, origin: new URL(c.req.url).origin, basic: c.req.query('tools') === 'basic' });
+  const r = await handleMcp(body, { db: c.env.DB, me, waitUntil: waitUntilOf(c), env: c.env, origin: new URL(c.req.url).origin, basic: c.req.query('tools') === 'basic', session: readSession(c.req.header('mcp-session-id')) });
+  if (r.session) c.header('mcp-session-id', r.session);
   // Token-in-URL is deprecated: the secret can leak through logs and screenshots. Clients should send a header.
   if (viaUrl) c.header('deprecation', 'true');
   return r.json === undefined ? c.body(null, r.status as 202) : c.json(r.json, r.status as 200);

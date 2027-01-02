@@ -142,6 +142,19 @@ export const MIGRATIONS: Migration[] = [
       `create index if not exists listeners_account on listeners (account_id)`,
     ],
   },
+  {
+    // Single chats inside an AI app, each with its own key (src/chats.ts), and handoffs that only one of them can open.
+    version: 22, name: 'chats', sql: [
+      `create table if not exists chats (id text primary key, account_id text not null, app text not null, name text, slug text, key_hash text not null, topics text not null default '[]', talks_to text, check_state text, check_every integer, check_hours integer, check_until text, last_check text, created_at text not null, saved_at text, last_seen text not null)`,
+      `create unique index if not exists chats_key on chats (key_hash)`,
+      `create unique index if not exists chats_name on chats (account_id, app, slug) where slug is not null`,
+      `alter table handoffs add column to_chat_id text`,
+      `alter table handoffs add column to_chat_slug text`,
+      `alter table handoffs add column from_chat_id text`,
+      `alter table handoffs add column taken_by text`,
+      `create index if not exists handoffs_chat on handoffs (to_chat_id) where to_chat_id is not null`,
+    ],
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

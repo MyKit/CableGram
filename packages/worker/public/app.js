@@ -550,9 +550,9 @@ const cap = (k) => { const t = CAP[k] || String(k).replace(/_/g, ' '); return t.
 // ---- handoffs -------------------------------------------------------------------------------------------------------------
 async function handoffs() {
   const { handoffs: list } = await api('GET', '/api/handoffs');
-  page('handoffs', pageHead('Handoffs', 'Move a conversation between your own AI apps. In one, say “send this to my Gemini”; in the other, “load my latest handoff”. Secrets are removed automatically.'),
+  page('handoffs', pageHead('Handoffs', 'Move a conversation between your own AI apps. In one, say “send this to my Gemini”; in the other, “load my latest handoff”. Name a chat, as in “send this to Payments”, and only that chat can open it. Secrets are removed automatically.'),
     h('div', { class: 'card' }, list.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Title', 'From', 'To', 'Size', 'Status', 'Created', ''].map((x) => h('th', {}, x)))),
-      h('tbody', {}, list.map((x) => h('tr', {}, h('td', {}, x.title), h('td', {}, x.from_agent), h('td', {}, x.to_agent), h('td', {}, Math.round(x.size / 1000) + ' k' + (x.redactions ? ` · ${x.redactions} redacted` : '')), h('td', {}, h('span', { class: 'badge ' + (x.status === 'ready' ? 'ok' : x.status === 'loaded' ? 'brand' : '') }, x.status)), h('td', {}, when(x.created_at)),
+      h('tbody', {}, list.map((x) => h('tr', {}, h('td', {}, x.title), h('td', {}, x.from_chat ? `${x.from_chat} (${x.from_agent})` : x.from_agent), h('td', {}, x.to_chat ? (x.to_agent === 'any' ? x.to_chat : `${x.to_chat} (${x.to_agent})`) : x.to_agent === 'any' ? 'any chat' : x.to_agent), h('td', {}, Math.round(x.size / 1000) + ' k' + (x.redactions ? ` · ${x.redactions} redacted` : '')), h('td', {}, h('span', { class: 'badge ' + (x.status === 'ready' ? 'ok' : x.status === 'loaded' ? 'brand' : '') }, x.status)), h('td', {}, when(x.created_at)),
         h('td', {}, x.status === 'ready' || x.status === 'loaded' ? h('button', { class: 'btn small danger', onclick: async () => { try { await api('DELETE', '/api/handoffs/' + x.id); toast('Revoked and erased.'); handoffs(); } catch (e) { fail(e); } } }, 'Revoke') : null)))))) : h('p', { class: 'muted' }, 'No handoffs yet.')));
 }
 

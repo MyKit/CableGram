@@ -3,6 +3,7 @@ import { Answer } from '@cablegram/protocol';
 import { z } from 'zod';
 import { ackMessage, logInbox, toMessage, type Me } from './core.js';
 import type { Env } from './env.js';
+import { chatByKey, chatKeyField, chatNews, topicsOf } from './chats.js';
 import { createListener, NewListener, waitForArrival } from './listeners.js';
 import { historyCutoff } from './plans.js';
 import { roomFor } from './topics.js';
@@ -12,26 +13,34 @@ interface Ctx { db: D1Database; me: Me; env?: Partial<Env>; origin?: string; wai
 const topic = z.string().max(100).optional().describe('Name or address of a topic, for example "launch" or "raj_design"');
 const approved = z.boolean().optional().describe('True means the user explicitly agreed to exactly this action in this conversation.');
 
+/** How many messages wait, per topic. Reads only; the senders notice nothing. */
+export async function waitingCounts(db: D1Database, me: Me, topicIds: string[] | null) {
+  const rows = await db.prepare(`select coalesce(rm.address, ?3 || '_' || tpc.slug) as address, count(*) as n, sum(r.message_id is null) as fresh
+    from thread_participants tp join messages m on m.thread_id = tp.thread_id and m.id > tp.since_id and m.id > coalesce((select floor from inbox_floor where participant_id = ?1), 0)
+    left join receipts r on r.message_id = m.id and r.participant_id = ?1 left join contacts c on c.owner_id = ?1 and c.contact_id = m.sender_id
+    left join topic_rooms rm on rm.thread_id = m.thread_id left join message_routes mr on mr.message_id = m.id and mr.participant_id = ?1 left join topics tpc on tpc.id = mr.topic_id
+    left join message_topics mt on mt.message_id = m.id
+    where tp.participant_id = ?1 and (m.sender_id <> ?1 or mt.self = 1) and coalesce(c.status, '') <> 'blocked' and coalesce(r.state, '') <> 'handled'
+      and (?2 is null or mr.topic_id in (select value from json_each(?2)) or rm.topic_id in (select value from json_each(?2)) or rm.topic_id in (select room_id from topic_links where topic_id in (select value from json_each(?2))))
+    group by 1 order by n desc limit 100`).bind(me.id, topicIds?.length ? JSON.stringify(topicIds) : null, me.handle).all<{ address: string | null; n: number; fresh: number }>();
+  const sum = (k: 'n' | 'fresh') => rows.results.reduce((s, r) => s + Number(r[k]), 0);
+  return { waiting: sum('n'), not_fetched_yet: sum('fresh'), by_topic: Object.fromEntries(rows.results.filter((r) => r.address).map((r) => [r.address, Number(r.n)])) };
+}
+
 export function quickTools(use: { wrap: (m: any) => unknown; notice: string; messageId: z.ZodType; send: (a: any, ctx: Ctx) => Promise<unknown> }) {
   return [
     {
       name: 'cablegram_peek', title: 'Anything new?',
-      schema: z.object({ topic }),
+      schema: z.object({ topic, chat_key: chatKeyField }),
       run: async (a: any, { db, me }: Ctx) => {
-        const topicId = a.topic ? (await roomFor(db, me, a.topic)).topic_id : null;
-        const [rows, asks] = await Promise.all([
-          db.prepare(`select coalesce(rm.address, ?3 || '_' || tpc.slug) as address, count(*) as n, sum(r.message_id is null) as fresh
-            from thread_participants tp join messages m on m.thread_id = tp.thread_id and m.id > tp.since_id and m.id > coalesce((select floor from inbox_floor where participant_id = ?1), 0)
-            left join receipts r on r.message_id = m.id and r.participant_id = ?1 left join contacts c on c.owner_id = ?1 and c.contact_id = m.sender_id
-            left join topic_rooms rm on rm.thread_id = m.thread_id left join message_routes mr on mr.message_id = m.id and mr.participant_id = ?1 left join topics tpc on tpc.id = mr.topic_id
-            left join message_topics mt on mt.message_id = m.id
-            where tp.participant_id = ?1 and (m.sender_id <> ?1 or mt.self = 1) and coalesce(c.status, '') <> 'blocked' and coalesce(r.state, '') <> 'handled'
-              and (?2 is null or mr.topic_id = ?2 or rm.topic_id = ?2 or rm.topic_id in (select room_id from topic_links where topic_id = ?2))
-            group by 1 order by n desc limit 100`).bind(me.id, topicId, me.handle).all<{ address: string | null; n: number; fresh: number }>(),
+        const chat = a.chat_key ? await chatByKey(db, me, a.chat_key, true) : null;
+        const ids = a.topic ? [(await roomFor(db, me, a.topic)).topic_id] : chat ? topicsOf(chat).map((t) => t.id) : null;
+        const [counts, asks, here] = await Promise.all([
+          waitingCounts(db, me, ids),
           db.prepare(`select count(*) as n from connection_requests q join participants p on p.id = q.from_id and p.disabled = 0 where q.to_id = ?1 and q.status = 'pending'`).bind(me.id).first<{ n: number }>(),
+          chat ? chatNews(db, me, chat) : null,
         ]);
-        const sum = (k: 'n' | 'fresh') => rows.results.reduce((s, r) => s + Number(r[k]), 0);
-        return { waiting: sum('n'), not_fetched_yet: sum('fresh'), by_topic: Object.fromEntries(rows.results.filter((r) => r.address).map((r) => [r.address, Number(r.n)])), connection_requests: Number(asks?.n ?? 0) };
+        return { ...counts, connection_requests: Number(asks?.n ?? 0), ...(here ? { handoffs: here.handoffs_for_this_chat?.length ?? 0, this_chat: here, ...(here.checks ? { checks: here.checks } : {}) } : {}) };
       },
     },
     {
@@ -41,7 +50,7 @@ export function quickTools(use: { wrap: (m: any) => unknown; notice: string; mes
         intent: z.enum(['answer', 'info', 'needs_info', 'accept', 'reject', 'counter', 'needs_human']).default('answer'),
         answers: z.array(Answer).max(50).optional().describe('Answers to numbered questions of the message, by their id'),
         from_topic: z.string().max(100).optional().describe('The user\'s own topic the message comes from, for example "launch".'),
-        keep_open: z.boolean().optional().describe('True leaves the message waiting. By default it is marked as handled.'), master_approved: approved,
+        chat_key: chatKeyField, keep_open: z.boolean().optional().describe('True leaves the message waiting. By default it is marked as handled.'), master_approved: approved,
       }),
       run: async (a: any, ctx: Ctx) => {
         const { db, me } = ctx, id = Number(a.message_id);
@@ -88,4 +97,4 @@ export function quickTools(use: { wrap: (m: any) => unknown; notice: string; mes
 }
 export const QUICK_SCOPES: Record<string, string> = { cablegram_peek: 'messages:read', cablegram_wait: 'messages:read', cablegram_topic_history: 'messages:read', cablegram_reply: 'messages:send', cablegram_set_up_wake_ups: 'messages:read' };
 /** A short list for apps that read every tool each time: add ?tools=basic to the address. The others still work when called. */
-export const BASIC = ['cablegram_get_policy', 'cablegram_peek', 'cablegram_check_inbox', 'cablegram_reply', 'cablegram_send', 'cablegram_ack', 'cablegram_wait', 'cablegram_open_topic', 'cablegram_topics', 'cablegram_topic_history', 'cablegram_list_contacts', 'cablegram_get_conversation', 'cablegram_search_messages', 'cablegram_connect', 'cablegram_handoff_send', 'cablegram_handoff_load', 'cablegram_menu', 'cablegram_set_up_wake_ups'];
+export const BASIC = ['cablegram_get_policy', 'cablegram_peek', 'cablegram_check_inbox', 'cablegram_reply', 'cablegram_send', 'cablegram_ack', 'cablegram_wait', 'cablegram_open_topic', 'cablegram_topics', 'cablegram_topic_history', 'cablegram_list_contacts', 'cablegram_get_conversation', 'cablegram_search_messages', 'cablegram_connect', 'cablegram_handoff_send', 'cablegram_handoff_load', 'cablegram_menu', 'cablegram_open_chat', 'cablegram_save_chat', 'cablegram_schedule_checks', 'cablegram_set_up_wake_ups'];

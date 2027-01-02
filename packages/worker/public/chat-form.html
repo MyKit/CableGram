@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Set up this chat</title>
+<style>
+:root{color-scheme:light dark;--bg:var(--color-background-primary,light-dark(#fff,#1f1f1e));--soft:var(--color-background-secondary,light-dark(#f5f5f3,#2a2a28));--ink:var(--color-text-primary,light-dark(#1b1b19,#f3f2ee));--dim:var(--color-text-secondary,light-dark(#5c5b56,#b5b3aa));--line:var(--color-border-primary,light-dark(#d5d4ce,#4a4945));--go:light-dark(#0b57d0,#8ab4f8);--on-go:light-dark(#fff,#10233f);--bad:light-dark(#b3261e,#f2b8b5)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:14px/1.45 var(--font-sans,system-ui,-apple-system,"Segoe UI",sans-serif)}
+h1{font-size:16px;margin:0 0 2px}p{margin:0}.dim{color:var(--dim);font-size:13px}
+fieldset{border:0;margin:16px 0 0;padding:0;min-width:0}legend,.label{font-weight:600;padding:0;margin-bottom:4px;display:block}
+label.pick{display:flex;gap:8px;align-items:center;padding:5px 0;min-height:32px;cursor:pointer;overflow-wrap:anywhere}input[type=radio],input[type=checkbox]{width:17px;height:17px;margin:0;flex:none;accent-color:var(--go)}
+.list{border:1px solid var(--line);border-radius:8px;padding:4px 12px;max-height:170px;overflow:auto;margin-top:4px}
+input[type=text],select{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;width:100%;min-height:38px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:16px}
+button{font:inherit;font-weight:600;border-radius:8px;border:1px solid var(--line);background:var(--soft);color:inherit;padding:8px 16px;min-height:38px;cursor:pointer}button.go{background:var(--go);border-color:var(--go);color:var(--on-go)}button:disabled{opacity:.6;cursor:default}
+:focus-visible{outline:2px solid var(--go);outline-offset:2px}
+#say{margin-top:12px}#say.bad{color:var(--bad)}
+</style></head><body>
+<p id="wait" class="dim" role="status">Loading your topics and chats…</p>
+<main id="f" hidden>
+  <h1>Set up this chat</h1><p class="dim" id="sub"></p>
+  <fieldset><label class="label" for="name">Name of this chat (optional)</label><input type="text" id="name" maxlength="60" placeholder="For example Payments" autocomplete="off" aria-describedby="nh"><p class="dim" id="nh">Later you can say “send this to Payments” in another chat.</p></fieldset>
+  <fieldset id="topics"><legend>Topics it works with</legend></fieldset>
+  <fieldset id="chats"><legend>Chats it exchanges work with</legend></fieldset>
+  <fieldset id="checks"><legend>Look for new messages by itself</legend><div class="two"><select id="every" aria-label="How often"></select><select id="hours" aria-label="For how long"></select></div><p class="dim" id="ch"></p></fieldset>
+  <fieldset><label class="pick"><input type="checkbox" id="never"> Do not show this in new chats</label></fieldset>
+  <div class="row"><button type="button" class="go" id="save">Save</button><button type="button" id="skip">Not now</button></div>
+</main>
+<p id="say" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+(() => {
+  const $ = (id) => document.getElementById(id), calls = new Map(); let n = 0, data = null, replace = false, done = false;
+  const post = (m) => parent.postMessage({ jsonrpc: '2.0', ...m }, '*');
+  const ask = (method, params) => new Promise((ok, no) => { const id = ++n; calls.set(id, { ok, no }); post({ id, method, params }); });
+  const el = (tag, props, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+  const say = (text, bad) => { $('say').textContent = text; $('say').className = bad ? 'bad' : ''; };
+  const look = (c) => { if (!c) return; if (c.theme) document.documentElement.dataset.theme = c.theme; for (const [k, v] of Object.entries(c.styles?.variables ?? {})) if (/^--[\w-]+$/.test(k) && v) document.documentElement.style.setProperty(k, v); };
+
+  /** "All" or "only these", with a list to tick. */
+  function choice(box, name, all, some, options, isAll) {
+    const list = el('div', { className: 'list', hidden: isAll }, ...options.map((o) => el('label', { className: 'pick' }, el('input', { type: 'checkbox', value: o.value, checked: o.picked }), el('span', { textContent: o.label }))));
+    const radio = (label, on, hide) => el('label', { className: 'pick' }, el('input', { type: 'radio', name, checked: on, onchange: () => { list.hidden = hide; } }), label);
+    box.append(radio(all, isAll, true), radio(some, !isAll, false), list);
+    return () => (list.hidden ? null : [...list.querySelectorAll('input:checked')].map((i) => i.value));
+  }
+  let topics = () => null, chats = () => null;
+  function show(d) {
+    if (data || !d || !d.form) return; data = d; const f = d.form, c = f.checks;
+    $('sub').textContent = `In ${d.app}. You can change this at any time.`;
+    $('name').value = f.name;
+    if (f.topics.length) topics = choice($('topics'), 't', 'All my topics', 'Only these', f.topics, !f.topics.some((t) => t.picked)); else $('topics').append(el('p', { className: 'dim', textContent: 'You have no topics yet, so it reads all your messages.' }));
+    if (f.chats.length) chats = choice($('chats'), 'c', 'All my chats', 'Only these', f.chats, f.all_chats); else $('chats').append(el('p', { className: 'dim', textContent: 'This is your first named chat. Set up another one in any of your AI apps, and the two can exchange work.' }));
+    if (c.possible === 'none') $('ch').textContent = `${d.app} cannot repeat a task in the same chat. Ask it to check whenever you like.`;
+    $('every').append(new Option('No automatic checks', '0'), ...c.every_options.map((o) => new Option(o.label, o.value))); $('hours').append(...c.hours_options.map((o) => new Option(o.label, o.value)));
+    $('every').value = c.on ? String(c.every) : '0'; $('hours').value = String(c.hours); if (!$('hours').value) $('hours').value = '8';
+    const hint = () => { const off = $('every').value === '0'; $('hours').hidden = off; if (c.possible !== 'none') $('ch').textContent = off ? '' : 'They run while this chat is open, and end by themselves.' + (c.possible === 'typed' ? ' Your assistant may give you one line to paste to start them.' : ''); };
+    $('every').onchange = hint; hint(); document.querySelector('#checks .two').hidden = c.possible === 'none';
+    $('wait').hidden = true; $('f').hidden = false; size();
+  }
+  const tell = (text) => ask('ui/message', { role: 'user', content: { type: 'text', text } }).catch(() => ask('ui/message', { role: 'user', content: [{ type: 'text', text }] }));
+  const end = (text) => { done = true; $('f').hidden = true; say(text); size(); };
+  const textOf = (r) => (r?.content ?? []).find((x) => x.type === 'text')?.text ?? '';
+
+  $('name').oninput = () => { if (replace) { replace = false; $('save').textContent = 'Save'; say(''); } };
+  // Not a <form>: the frame an app shows this in does not allow sending one.
+  $('name').onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) $('save').click(); };
+  $('save').onclick = async () => {
+    if (done || !data) return;
+    const t = topics(), c = chats(), every = Number($('every').value), hours = Number($('hours').value), timer = data.form.checks.possible !== 'none';
+    if (t && !t.length) return say('Tick at least one topic, or choose all.', true);
+    $('save').disabled = true; say('Saving…');
+    try {
+      const args = { chat_key: data.chat_key, name: $('name').value.trim(), topics: t ?? [], chats: c ?? 'all', ...(timer ? { check_every_minutes: every, ...(every ? { check_for_hours: hours } : {}) } : {}), ...($('never').checked ? { ask_in_new_chats: false } : {}), ...(replace ? { replace: true } : {}), master_approved: true };
+      const r = await ask('tools/call', { name: 'cablegram_save_chat', arguments: args }), text = textOf(r);
+      if (r.isError) {
+        if (text.startsWith('name_taken')) { replace = true; $('save').textContent = 'Use the name here instead'; return say(`Another chat in ${data.app} has this name. Choose another name, or move it here: the older chat then loses its access.`, true); }
+        return say(text.replace(/^[a-z_]+: /, ''), true);
+      }
+      const o = JSON.parse(text), checks = timer && every ? ` Automatic checks: ${$('every').selectedOptions[0].text.toLowerCase()}, ${$('hours').selectedOptions[0].text.toLowerCase()}.` : '';
+      end('Saved.' + (checks ? ' Your assistant starts the checks now.' : ''));
+      await tell(`I have set up this chat on CableGram${o.name ? ` as "${o.name}"` : ''}. Topics: ${Array.isArray(o.topics) ? o.topics.join(', ') : 'all'}.${checks}${checks ? ' Please start them now.' : ''}${o.handoffs_for_this_chat ? ' Work is waiting for this chat: show me what it is.' : ''}`).catch(() => say(checks ? 'Saved. Now tell your assistant: start the CableGram checks.' : 'Saved.'));
+    } catch (err) { say('This could not be saved here. Tell your assistant your choices instead.', true); } finally { $('save').disabled = false; size(); }
+  };
+  $('skip').onclick = async () => {
+    const never = $('never').checked; end('Skipped. Say “set up this chat on CableGram” whenever you want it.');
+    await tell(never ? 'Not now, and do not show the CableGram set-up in new chats.' : 'Not now. Please do not ask again in this chat.').catch(() => {});
+  };
+
+  const size = () => post({ method: 'ui/notifications/size-changed', params: { width: Math.ceil(document.documentElement.scrollWidth), height: Math.ceil(document.body.getBoundingClientRect().height) } });
+  addEventListener('message', (e) => {
+    const m = e.data; if (e.source !== parent || !m || m.jsonrpc !== '2.0') return;
+    if (m.id !== undefined && !m.method) { const c = calls.get(m.id); calls.delete(m.id); if (c) m.error ? c.no(new Error(m.error.message)) : c.ok(m.result); return; }
+    if (m.method === 'ui/notifications/tool-result') { try { show(m.params?.structuredContent ?? JSON.parse(textOf(m.params))); } catch { $('wait').textContent = 'The form could not be loaded. Tell your assistant your choices instead.'; } }
+    else if (m.method === 'ui/notifications/tool-cancelled') $('wait').textContent = 'Cancelled.';
+    else if (m.method === 'ui/notifications/host-context-changed') look(m.params);
+    else if (m.id !== undefined) post({ id: m.id, result: {} }); // ping, teardown
+  });
+  new ResizeObserver(size).observe(document.body);
+  ask('ui/initialize', { protocolVersion: '2026-01-26', appInfo: { name: 'cablegram-chat-form', version: '1.0.0' }, appCapabilities: { availableDisplayModes: ['inline'] } })
+    .then((r) => { look(r?.hostContext); post({ method: 'ui/notifications/initialized', params: {} }); }).catch(() => {});
+})();
+</script></body></html>

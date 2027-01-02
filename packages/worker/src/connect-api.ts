@@ -9,6 +9,8 @@ import { logActivity } from './core.js';
 import { answerRequest, cancelRequest, decideRequest, KINDS, listRequests, loadRules, requestConnection, saveRules, whoMay } from './connections.js';
 import { loadPresence, savePresence } from './presence.js';
 import { loadTopics } from './routing.js';
+import { listChats, removeChat, setChecks } from './chats.js';
+import { loadPolicy, savePolicy } from './policy.js';
 import { createListener, LISTENER_APPS, listListeners, removeListener, WHAT } from './listeners.js';
 import { addDevice, listDevices, pushToDevices, removeDevice, vapid } from './webpush.js';
 import { loadBrand } from './settings.js';
@@ -34,7 +36,7 @@ connectApi.put('/api/contacts/:handle/rules', async (c) => { const rules = await
 // ---- topics as rooms (creating, sorting and deleting them: /api/topics in web-api.ts) ----
 connectApi.get('/api/rooms', async (c) => c.json(await listRooms(c.env.DB, c.get('me'))));
 connectApi.post('/api/rooms', async (c) => c.json(await openTopic(c.env.DB, c.get('me'), z.object({ name: z.string().trim().min(2).max(60), description: z.string().trim().max(300).optional() }).parse(await body(c))), 201));
-connectApi.get('/api/rooms/:address', async (c) => c.json(await roomDetail(c.env.DB, c.get('me'), c.req.param('address'))));
+connectApi.get('/api/rooms/:address', async (c) => c.json(await roomDetail(c.env.DB, c.get('me'), c.req.param('address'), true)));
 connectApi.put('/api/rooms/:address/rules', async (c) => { const rules = await saveRoomRules(c.env.DB, c.get('me'), c.req.param('address'), await body(c)); await did(c, 'topic_rules_set', { topic: c.req.param('address') }); return c.json({ rules }); });
 connectApi.post('/api/rooms/:address/people', async (c) => { const b = await body(c), r = await changePeople(c.env.DB, c.get('me'), c.req.param('address'), b); await did(c, 'topic_people', { topic: c.req.param('address'), action: b.action, handles: b.handles }); return c.json(r); });
 
@@ -50,6 +52,10 @@ connectApi.put('/api/reach', async (c) => {
 });
 
 /** Wake-ups: programs next to an AI app that hear of new messages. */
+connectApi.get('/api/chats', async (c) => c.json({ chats: await listChats(c.env.DB, c.get('accountId')), ask_in_new_chats: (await loadPolicy(c.env.DB, c.get('accountId'))).ask_in_new_chats }));
+connectApi.put('/api/chats', async (c) => { const { ask_in_new_chats } = z.object({ ask_in_new_chats: z.boolean() }).parse(await body(c)); await savePolicy(c.env.DB, c.get('accountId'), { ...(await loadPolicy(c.env.DB, c.get('accountId'))), ask_in_new_chats }); return c.json({ ok: true }); });
+connectApi.put('/api/chats/:id', async (c) => { const { checks } = z.object({ checks: z.enum(['on', 'paused', 'stopped']) }).parse(await body(c)); const r = await setChecks(c.env.DB, c.get('accountId'), c.req.param('id'), checks); await did(c, 'chat_checks_changed', { checks }); return c.json(r); });
+connectApi.delete('/api/chats/:id', async (c) => { await removeChat(c.env.DB, c.get('accountId'), c.req.param('id')); await did(c, 'chat_removed'); return c.json({ ok: true }); });
 connectApi.get('/api/listeners', async (c) => c.json({ listeners: await listListeners(c.env.DB, c.get('accountId')), apps: Object.entries(LISTENER_APPS).map(([id, name]) => ({ id, name, what: WHAT[id as keyof typeof WHAT] })) }));
 connectApi.post('/api/listeners', async (c) => { const r = await createListener(c.env.DB, c.get('me'), await body(c), (c.env.PUBLIC_URL ?? new URL(c.req.url).origin).replace(/\/$/, '')); await did(c, 'wake_up_created', { app: r.app, topic: r.topic }); return c.json(r, 201); });
 connectApi.delete('/api/listeners/:id', async (c) => { await removeListener(c.env.DB, c.get('accountId'), c.req.param('id')); await did(c, 'wake_up_removed'); return c.json({ ok: true }); });

@@ -314,6 +314,8 @@ export interface InboxParams {
   all?: boolean;
   /** Only what belongs to this topic of mine: its own room, the rooms it writes to, and messages sorted into it. Goes past the split between agents. */
   topic_id?: string;
+  /** The same for several topics: those of one chat. */
+  topic_ids?: string[];
 }
 
 export type InboxRow = InboxMessage & { subject: string; topic_slug: string | null; topic_name: string | null; topic_instructions: string | null; route_state: string | null; route_dest: string | null; route_reason: string | null; sender_platform: string | null; room: { address: string; name: string; mine: boolean; guidelines: string } | null; from_my_topic: string | null; /** The rules of my topic this belongs to. */ topic_rules: RoomRules | null };
@@ -325,7 +327,7 @@ export async function readInbox(db: D1Database, me: Me, p: InboxParams): Promise
   const after = Math.max(p.after ?? 0, floor);
   const limit = Math.min(Math.max(p.limit ?? 50, 1), 200);
   const deadline = Date.now() + Math.min(p.wait ?? 0, 25) * 1000;
-  const destKey = me.destination_id ?? '';
+  const destKey = me.destination_id ?? '', only = p.topic_ids?.length ? JSON.stringify(p.topic_ids) : p.topic_id ? JSON.stringify([p.topic_id]) : null;
   const cutoff = p.pending || p.all ? null : await historyCutoff(db, me.account_id); // what still waits for an answer is not history
   const fetchBatch = async () =>
     (
@@ -345,16 +347,16 @@ export async function readInbox(db: D1Database, me: Me, p: InboxParams): Promise
          left join message_topics mt on mt.message_id = m.id and mt.self = 1 and m.sender_id = ?1
          left join topics ft on ft.id = mt.from_topic_id
          where (m.sender_id <> ?1 or mt.self = 1) and m.id > tp.since_id and coalesce(c.status,'') <> 'blocked' and m.id > ?2 and (?7 is null or m.created_at >= ?7) and (?3 = 0 or coalesce(r.state,'') <> 'handled')
-           and (?8 is null or mr.topic_id = ?8 or m.thread_id in (select r1.thread_id from topic_rooms r1 where r1.topic_id = ?8 or r1.topic_id in (select l.room_id from topic_links l where l.topic_id = ?8)))
+           and (?8 is null or mr.topic_id in (select value from json_each(?8)) or m.thread_id in (select r1.thread_id from topic_rooms r1 where r1.topic_id in (select value from json_each(?8)) or r1.topic_id in (select l.room_id from topic_links l where l.topic_id in (select value from json_each(?8)))))
            and (?6 = 1 or (coalesce(mr.state,'routed') = 'routed' and (?8 is not null or coalesce(mr.destination_id,'') = ?5)))
          order by m.id limit ?4`,
-      ).bind(me.id, after, p.pending ? 1 : 0, limit, destKey, p.all ? 1 : 0, cutoff, p.topic_id ?? null).all<any>()
+      ).bind(me.id, after, p.pending ? 1 : 0, limit, destKey, p.all ? 1 : 0, cutoff, only).all<any>()
     ).results;
 
   // Unrouted messages are handed to the first agent that asks, as a routing task, not as mail.
   const toRoute: (InboxMessage & { subject: string })[] = [];
   const claim = async () => {
-    if (p.all || p.topic_id) return;
+    if (p.all || only) return;
     const ids = await claimForRouting(db, me);
     for (const id of ids) {
       const row = await db.prepare(`select ${MSG_COLS}, t.subject, case when c.status = 'allowed' then 'contact' else 'unknown' end as sender_trust ${MSG_FROM} join threads t on t.id = m.thread_id left join contacts c on c.owner_id = ?2 and c.contact_id = m.sender_id where m.id = ?1`).bind(id, me.id).first<any>();

@@ -130,7 +130,7 @@ describe('the everyday tools', () => {
     expect(SHORT_RULES.length).toBeLessThan(2000);
     const all = (await rpc('/mcp')).body.result.tools, few = (await rpc('/mcp?tools=basic')).body.result.tools;
     expect(few.map((x: any) => x.name)).toEqual(all.slice(0, few.length).map((x: any) => x.name));
-    expect(few.length).toBeLessThan(20); expect(JSON.stringify(few).length).toBeLessThan(JSON.stringify(all).length / 2);
+    expect(few.length).toBeLessThan(22); expect(JSON.stringify(few).length).toBeLessThan(JSON.stringify(all).length / 2);
   });
   it('looking again at the same messages writes nothing about them', async () => {
     const { t, maya, raj } = await setup(); await write(raj, 'maya'); await maya.tool('cablegram_check_inbox');

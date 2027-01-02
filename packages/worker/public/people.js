@@ -140,7 +140,7 @@ const PLAN_OK = { yes: ['Works', 'ok'], no: ['Not possible', 'bad'], admin: ['Ad
 /** Which plans of this app can connect. */
 const plansTable = (a) => (a.plans.length ? h('div', { class: 'can' }, a.plans.map((p) => h('div', {}, h('b', {}, p.name), h('span', { class: 'badge ' + PLAN_OK[p.ok][1] }, PLAN_OK[p.ok][0]), p.note ? h('span', { class: 'muted small' }, p.note) : null))) : null);
 async function setConnect(tab, q) {
-  const [{ connections }, g, wakes, rooms] = await Promise.all([api('GET', '/api/connections'), api('GET', '/api/public/connect'), api('GET', '/api/listeners'), api('GET', '/api/rooms')]);
+  const [{ connections }, g, wakes, rooms, mine] = await Promise.all([api('GET', '/api/connections'), api('GET', '/api/public/connect'), api('GET', '/api/listeners'), api('GET', '/api/rooms'), api('GET', '/api/chats')]);
   const token = sessionStorage.getItem('agent_token'), out = h('div'), panel = h('div', { class: 'guide' });
   const show = (t) => out.replaceChildren(h('div', { class: 'banner ok' }, 'Your agent token (shown once, keep it secret):'), h('pre', {}, t), h('p', { class: 'small' }, 'Send it as the header ', h('code', {}, 'Authorization: Bearer <token>'), ' to ', h('code', {}, g.address), ' (Streamable HTTP).'));
   if (token) { show(token); sessionStorage.removeItem('agent_token'); }
@@ -158,9 +158,22 @@ async function setConnect(tab, q) {
   settingsShell(tab, q.get('welcome') ? h('div', { class: 'banner ok' }, 'Welcome! Connect your AI app, then ask it to check your messages.') : null,
     h('div', { class: 'card' }, h('h2', {}, 'Connect an AI app'), h('p', { class: 'muted' }, 'Which app do you use?'), pick, panel),
     h('div', { class: 'card' }, h('h2', {}, 'Connected apps'), connections.length ? connections.map((x) => h('div', { class: 'list-row' }, h('div', { class: 'grow' }, h('b', {}, x.name), h('div', { class: 'muted small' }, (x.scopes.includes('agent') ? 'may do everything your assistant can' : 'messages, contacts, topics and handoffs') + (x.agent ? ' · as ' + x.agent : '') + ' · ' + (x.last_used_at ? 'used ' + ago(x.last_used_at) : 'not used yet')), x.extra.length ? h('div', { class: 'small mt' }, 'You also allowed it to:', x.extra.map((p) => h('div', { class: 'row' }, h('span', { class: 'grow' }, p.may), h('button', { class: 'btn small', onclick: act(() => api('DELETE', `/api/connections/${x.id}/permissions/${encodeURIComponent(p.scope)}`), 'Taken back.', () => setConnect(tab, q)) }, 'Take back')))) : null), h('button', { class: 'btn small danger', onclick: act(() => api('DELETE', '/api/connections/' + x.id), 'Disconnected.', () => setConnect(tab, q)) }, 'Disconnect'))) : h('p', { class: 'muted' }, 'None yet.')),
-    wakeCard(wakes, rooms),
+    chatsCard(mine), wakeCard(wakes, rooms),
     h('details', { class: 'card', open: !!token }, h('summary', {}, 'Connect with a token instead'), h('p', { class: 'muted' }, 'For servers and tools that cannot open a sign-in page. For anything you share, use a limited API key from API and webhooks.'), out,
       h('button', { class: 'btn mt', onclick: act(async () => show((await api('POST', '/api/agent/rotate-token')).token), null, null, 'Create a new token? The old one stops working.') }, 'Create a new agent token')));
+}
+
+/** Single chats in the AI apps, each with a name of its own. Set up inside the chat; here they can be looked at and ended. */
+function chatsCard({ chats, ask_in_new_chats: ask }) {
+  const say = (k) => (!k ? 'no automatic checks' : k.state === 'on' ? `checks every ${k.every_minutes < 60 ? k.every_minutes + ' minutes' : k.every_minutes === 60 ? 'hour' : k.every_minutes / 60 + ' hours'} until ${when(k.until)}` + (k.last ? ', last ' + ago(k.last) : ', not run yet') : { paused: 'checks paused', ended: 'checks ended', stopped: 'checks stopped' }[k.state]);
+  const again = () => setConnect('connect', new URLSearchParams()), box = h('input', { type: 'checkbox', checked: ask, onchange: act(() => api('PUT', '/api/chats', { ask_in_new_chats: box.checked }), 'Saved.') });
+  const set = (c, checks, done) => h('button', { class: 'btn small', onclick: act(() => api('PUT', '/api/chats/' + c.id, { checks }), done, again) }, checks === 'on' ? 'Resume checks' : checks === 'paused' ? 'Pause checks' : 'Stop checks');
+  return h('div', { class: 'card' }, h('h2', {}, 'Chats'), h('p', { class: 'muted' }, 'A chat in one of your AI apps can have a name. Say “send this to Payments” in any other chat, and only that one can open it.'),
+    chats.length ? chats.map((c) => h('div', { class: 'list-row' }, h('div', { class: 'grow' }, h('b', {}, c.name || 'Unnamed chat'), ' ', h('span', { class: 'badge' }, c.app), h('div', { class: 'muted small' }, (c.topics.length ? c.topics.join(', ') : 'all topics') + ' · ' + say(c.checks) + ' · used ' + ago(c.last_seen))),
+      h('div', { class: 'row' }, c.checks?.state === 'on' ? set(c, 'paused', 'Paused.') : c.checks?.state === 'paused' ? set(c, 'on', 'Running again.') : null, ['on', 'paused'].includes(c.checks?.state) ? set(c, 'stopped', 'Stopped.') : null,
+        h('button', { class: 'btn small', onclick: act(() => api('DELETE', '/api/chats/' + c.id), 'Removed.', again, 'Remove this chat? It loses its key. Work waiting for it goes to the next chat you give the same name.') }, 'Remove'))))
+      : h('p', { class: 'muted' }, 'None yet. Ask any connected app to check your messages: it then offers to set up the chat.'),
+    h('label', { class: 'row mt' }, box, h('span', {}, 'Offer the set-up form in new chats')));
 }
 
 /** Wake-ups: an AI app on this person's computer is told when a message arrives. */
@@ -171,7 +184,7 @@ function wakeCard({ listeners, apps }, rooms) {
   const line = (t) => h('div', { class: 'row cmd' }, h('code', { class: 'code grow' }, t), copyBtn(t));
   return h('div', { class: 'card' }, h('h2', {}, 'Wake-ups'), h('p', { class: 'muted' }, 'Let an AI app on your computer know when a message arrives in a topic you are in. It hears who wrote and where, never the text. Strangers and suspicious messages do not wake it.'),
     listeners.map((l) => h('div', { class: 'list-row' }, h('div', { class: 'grow' }, h('b', {}, l.name), h('div', { class: 'muted small' }, (l.topic || 'all messages') + ' · ' + (l.last_seen ? 'listening, last seen ' + ago(l.last_seen) : 'not used yet'))),
-      h('button', { class: 'btn small', onclick: act(() => api('DELETE', '/api/listeners/' + l.id), 'Removed.', null, 'Remove this wake-up? The app is no longer told about new messages.') }, 'Remove'))),
+      h('button', { class: 'btn small', onclick: act(() => api('DELETE', '/api/listeners/' + l.id), 'Removed.', () => setConnect('connect', new URLSearchParams()), 'Remove this wake-up? The app is no longer told about new messages.') }, 'Remove'))),
     h('div', { class: 'grid g2 mt' }, field('App', app), field('Listen to', topic)), what,
     h('button', { class: 'btn primary', onclick: act(async () => {
       const r = await api('POST', '/api/listeners', { app: app.value, topic: topic.value || undefined });

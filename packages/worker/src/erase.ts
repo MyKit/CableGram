@@ -31,6 +31,7 @@ export async function eraseAccount(db: D1Database, accountId: string) {
     db.prepare(`delete from api_keys where account_id = ?1`).bind(accountId),
     db.prepare(`delete from agent_clients where participant_id = ?1`).bind(id),
     db.prepare(`delete from listeners where account_id = ?1`).bind(accountId),
+    db.prepare(`delete from chats where account_id = ?1`).bind(accountId),
     db.prepare(`delete from receipts where participant_id = ?1`).bind(id),
     db.prepare(`delete from receipt_via where participant_id = ?1`).bind(id),
     db.prepare(`delete from ooo_replies where participant_id = ?1`).bind(id),

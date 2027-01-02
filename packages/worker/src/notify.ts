@@ -27,6 +27,7 @@ export const EVENT_CATALOG = [
   { key: 'deadline', label: 'Answer due within a day', description: 'Someone needs an answer from you within 24 hours.', default: true },
   { key: 'commitment', label: 'Promise due', description: 'Something you committed to is due within a day or overdue.', default: true },
   { key: 'app_connected', label: 'AI app connected', description: 'An AI app was connected to your account or was given more permission.', default: true },
+  { key: 'chat_replaced', label: 'A chat was replaced', description: 'A new chat took the name and the handoffs of one of your chats.', default: true },
   { key: 'handoff_ready', label: 'Context handoff ready', description: 'One of your agents sent context to another of your agents.', default: true },
 ] as const;
 export type EventKey = (typeof EVENT_CATALOG)[number]['key'];

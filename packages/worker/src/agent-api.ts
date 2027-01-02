@@ -15,6 +15,7 @@ import { ackMessage, getMessages, getThread, listContacts, listThreads, logActiv
 import { HttpError, randomToken, sha256Hex } from './util.js';
 import { publicTopicsFor } from './routing.js';
 import { scopeFor } from './devapi.js';
+import { chatByKey } from './chats.js';
 import { createHandoff, listHandoffs, loadHandoff } from './handoff.js';
 
 /** The protocol HTTP API (/v1), authenticated with an agent token. Used by SDKs, scripts and the stdio MCP server. */
@@ -36,9 +37,9 @@ agentApi.use('/v1/*', async (c, next) => {
 
 // ---- context handoffs (REST) ----------------------------------------------------------------------------------
 agentApi.post('/v1/handoffs', async (c) => c.json(await createHandoff(c.env.DB, c.get('me'), await readJson(c)), 201));
-agentApi.get('/v1/handoffs', async (c) => c.json({ handoffs: await listHandoffs(c.env.DB, c.get('me').account_id ?? '') }));
-agentApi.get('/v1/handoffs/latest', async (c) => c.json(await loadHandoff(c.env.DB, c.get('me'), { section: Number(c.req.query('section') ?? 0) || undefined, transcript_chunk: Number(c.req.query('chunk') ?? 0) || undefined })));
-agentApi.get('/v1/handoffs/:id', async (c) => c.json(await loadHandoff(c.env.DB, c.get('me'), { id: c.req.param('id'), section: Number(c.req.query('section') ?? 0) || undefined, transcript_chunk: Number(c.req.query('chunk') ?? 0) || undefined })));
+agentApi.get('/v1/handoffs', async (c) => c.json({ handoffs: await listHandoffs(c.env.DB, c.get('me').account_id ?? '', 20, { chat: c.req.header('x-chat-key') ? (await chatByKey(c.env.DB, c.get('me'), c.req.header('x-chat-key')!)).id : null }) }));
+agentApi.get('/v1/handoffs/latest', async (c) => c.json(await loadHandoff(c.env.DB, c.get('me'), { chat_key: c.req.header('x-chat-key'), section: Number(c.req.query('section') ?? 0) || undefined, transcript_chunk: Number(c.req.query('chunk') ?? 0) || undefined })));
+agentApi.get('/v1/handoffs/:id', async (c) => c.json(await loadHandoff(c.env.DB, c.get('me'), { chat_key: c.req.header('x-chat-key'), id: c.req.param('id'), section: Number(c.req.query('section') ?? 0) || undefined, transcript_chunk: Number(c.req.query('chunk') ?? 0) || undefined })));
 
 agentApi.get('/v1/me', (c) => c.json({ participant: c.get('me'), protocol: '0.1' }));
 

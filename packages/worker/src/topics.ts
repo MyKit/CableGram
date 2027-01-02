@@ -316,7 +316,8 @@ export async function roomRequests(db: D1Database, me: Me) {
 }
 export const countRoomRequests = async (db: D1Database, me: Me) => Number((await db.prepare(`select (select count(*) from topic_members k join topics t on t.id = k.topic_id join participants p on p.id = k.participant_id and p.disabled = 0 where t.account_id = ?1 and k.status = 'waiting') + (select count(*) from topic_members k join topics t on t.id = k.topic_id where k.participant_id = ?2 and k.status = 'invited') as n`).bind(me.account_id ?? '', me.id).first<{ n: number }>())?.n ?? 0);
 
-export async function roomDetail(db: D1Database, me: Me, address: string) {
+/** `everything`: for the person's own screen. Chats see only the handoffs that are open to all of them. */
+export async function roomDetail(db: D1Database, me: Me, address: string, everything = false) {
   const room = await roomFor(db, me, address), own = room.owner_id === me.id, thread_id = await ensureRoom(db, room);
   const rows = (await db.prepare(`select p.handle, p.display_name as name, k.status, k.note, k.created_at from topic_members k join participants p on p.id = k.participant_id and p.disabled = 0 where k.topic_id = ?1 ${own ? '' : `and k.status = 'approved'`} order by k.created_at limit 1000`).bind(room.topic_id).all<any>()).results;
   const by = (s: string) => rows.filter((r) => r.status === s).map((r) => ({ handle: r.handle as string, name: r.name as string, ...(s === 'waiting' ? { note: r.note as string, suspicious: screenText([r.note]).suspicious || undefined } : {}), since: r.created_at as string }));
@@ -324,7 +325,8 @@ export async function roomDetail(db: D1Database, me: Me, address: string) {
   const shown = { guidelines: room.rules.guidelines, who_posts: room.rules.who_posts, share_history: room.rules.share_history, reject_kinds: room.rules.reject_kinds };
   if (!own) return { ...base, people: { approved: by('approved') }, rules: shown };
   const links = (await db.prepare(`select p.handle, t.slug, l.last_at from topic_links l join topics t on t.id = l.room_id join participants p on p.account_id = t.account_id and p.kind <> 'service' where l.topic_id = ?1 order by l.last_at desc limit 100`).bind(room.topic_id).all<any>()).results;
-  const handoffs = (await db.prepare(`select id, title, from_agent, to_agent, created_at, loaded_at from handoffs where topic_id = ?1 and account_id = ?2 and revoked_at is null and expires_at > ?3 order by created_at desc limit 20`).bind(room.topic_id, me.account_id, nowIso()).all<any>()).results;
+  const handoffs = (await db.prepare(`select h.id, h.title, h.from_agent, h.to_agent, coalesce(c.name, h.to_chat_slug) as to_chat, h.created_at, h.loaded_at from handoffs h left join chats c on c.id = h.to_chat_id where h.topic_id = ?1 and h.account_id = ?2 and h.revoked_at is null and h.expires_at > ?3
+    and (?4 = 1 or (h.to_chat_id is null and h.to_chat_slug is null and h.taken_by is null)) order by h.created_at desc limit 20`).bind(room.topic_id, me.account_id, nowIso(), everything ? 1 : 0).all<any>()).results;
   return { ...base, id: room.topic_id, slug: room.slug, visibility: room.visibility, people: { approved: by('approved'), waiting: by('waiting'), invited: by('invited'), blocked: by('blocked') }, writes_to: links.map((l) => addressOf(l.handle, l.slug)), handoffs, rules: room.rules };
 }
 
