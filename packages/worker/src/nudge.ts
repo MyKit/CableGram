@@ -2,8 +2,9 @@
  * "Nudge": ask again with one tap about a message nobody has answered, without writing another one.
  *  - The other person gets a notification that says who is waiting, never what about, and the message comes back to the top of
  *    "Waiting on you" and into the inbox of their AI app. Nothing is added to the conversation.
- *  - Only people who have approved the sender, or who share a topic with them, can be nudged. Nobody is told who did not get one
- *    because of a block. People who are away are left alone.
+ *  - Only people who have approved the sender, or who share a topic with them, can be nudged. In a topic somebody who blocked the
+ *    sender looks like everybody else, and simply gets no notification. People who are away are left alone; only those who
+ *    approved the sender are named as away.
  *  - It cannot be used to pester: not in the first 15 minutes, once a day about one message and three times at most, three a
  *    day to one person and thirty a day altogether.
  */
@@ -26,7 +27,7 @@ const ASKS = `m.intent in ('info','ask','propose','counter','needs_info','needs_
 const OPEN = `from messages m join threads t on t.id = m.thread_id and t.status = 'open' join thread_participants tp on tp.thread_id = m.thread_id and tp.participant_id <> m.sender_id and m.id > tp.since_id
   join participants p on p.id = tp.participant_id and p.disabled = 0 and p.kind <> 'service' and p.account_id is not null
   left join topic_rooms rm on rm.thread_id = m.thread_id left join contacts c on c.owner_id = p.id and c.contact_id = m.sender_id left join nudges g on g.message_id = m.id and g.to_id = p.id
-  where m.sender_id = ?1 and ${ASKS} and coalesce(c.status, '') <> 'blocked' and (c.status = 'allowed' or rm.thread_id is not null)
+  where m.sender_id = ?1 and ${ASKS} and exists (select 1 from thread_participants z where z.thread_id = m.thread_id and z.participant_id = ?1) and (c.status = 'allowed' or rm.thread_id is not null)
     and not exists (select 1 from messages x where x.thread_id = m.thread_id and x.id > m.id and x.sender_id = p.id and ${ANSWERS})`;
 
 interface Row { id: number; created_at: string; pid: string; handle: string; n: number | null; last_at: string | null }
@@ -59,8 +60,8 @@ export async function nudge(db: D1Database, me: Me, raw: unknown, by: 'master' |
   if (me.kind === 'service') throw new HttpError(403, 'forbidden', 'not available here');
   await endExpired(db, me.id);
   // A conversation: my newest message in it that somebody has not answered.
-  const rows = (await db.prepare(`select m.id, m.created_at, m.thread_id, m.body, t.subject, rm.address, (select count(*) from thread_participants z where z.thread_id = m.thread_id) as size, p.id as pid, p.handle, p.account_id, (select json from presence pr where pr.account_id = p.account_id) as presence, g.n, g.last_at ${OPEN}
-    and ${b.message_id ? 'm.id = ?2' : 'm.thread_id = ?2'} order by m.id desc, p.handle limit ${PEOPLE + 1}`).bind(me.id, b.message_id ?? b.thread_id!).all<Row & { thread_id: string; body: string; subject: string; address: string | null; size: number; account_id: string; presence: string | null }>()).results;
+  const rows = (await db.prepare(`select m.id, m.created_at, m.thread_id, m.body, t.subject, rm.address, (select count(*) from thread_participants z where z.thread_id = m.thread_id) as size, p.id as pid, p.handle, p.account_id, c.status as rel, (select json from presence pr where pr.account_id = p.account_id) as presence, g.n, g.last_at ${OPEN}
+    and ${b.message_id ? 'm.id = ?2' : 'm.thread_id = ?2'} order by m.id desc, p.handle limit ${PEOPLE + 1}`).bind(me.id, b.message_id ?? b.thread_id!).all<Row & { thread_id: string; body: string; subject: string; address: string | null; size: number; account_id: string; rel: string | null; presence: string | null }>()).results;
   const open = rows.filter((r) => r.id === rows[0]?.id), first = open[0];
   if (!first || screenText([first.subject, first.body]).suspicious) throw new HttpError(409, 'nothing_to_nudge', 'there is nobody to nudge here: they have answered, or they have not approved you yet');
   if (open.length > PEOPLE) throw new HttpError(422, 'too_many_people', `a nudge reaches at most ${PEOPLE} people; write a message instead`);
@@ -71,7 +72,7 @@ export async function nudge(db: D1Database, me: Me, raw: unknown, by: 'master' |
     if (!next) throw new HttpError(409, 'nudged_enough', `you have nudged them ${MOST} times about this message; write to them instead`);
     throw new HttpError(409, 'too_early', open.some((r) => r.last_at) ? 'you can nudge once a day about the same message' : 'give them a little time: a nudge is possible 15 minutes after you wrote', Math.max(1, Math.ceil((Date.parse(next) - Date.now()) / 1000)));
   }
-  const away = ready.filter((r) => oooActive(parsePresence(r.presence), now)), here = ready.filter((r) => !away.includes(r));
+  const absent = (r: (typeof ready)[number]) => oooActive(parsePresence(r.presence), now), away = ready.filter((r) => r.rel === 'allowed' && absent(r)), here = ready.filter((r) => !away.includes(r));
   if (!here.length) throw new HttpError(409, 'away', `${away.length === 1 ? '@' + away[0]!.handle + ' is' : 'they are'} away at the moment; your message is waiting for them`);
   if (!(await hit(db, `nudge:${me.id}`, 30, 86400))) throw new HttpError(429, 'too_many_requests', 'at most 30 nudges a day', untilNext(86400));
   const nudged: string[] = [];
@@ -81,6 +82,7 @@ export async function nudge(db: D1Database, me: Me, raw: unknown, by: 'master' |
     const w = await db.prepare(`insert into nudges (message_id, to_id, from_id, n, first_at, last_at) values (?1,?2,?3,1,?4,?4) on conflict (message_id, to_id) do update set n = n + 1, last_at = excluded.last_at where nudges.n < ${MOST} and nudges.last_at <= ?5`).bind(r.id, r.pid, me.id, now, new Date(Date.parse(now) - AGAIN_MS).toISOString()).run();
     if (!w.meta.changes) continue;
     nudged.push(r.handle);
+    if (r.rel === 'blocked' || absent(r)) continue;
     await notifyAccount(db, r.account_id, 'nudge', `${me.handle} is waiting for your answer${first.address ? ` in ${first.address}` : ''}.`, { from: me.handle, path: first.address ? `/app#/topics/${encodeURIComponent(first.address)}` : first.size > 2 ? `/app#/thread/${first.thread_id}` : `/app#/chats/${encodeURIComponent(me.handle)}` });
   }
   if (!nudged.length) throw new HttpError(429, 'too_many_requests', 'you have nudged them three times today; that is enough', untilNext(86400));
@@ -98,7 +100,7 @@ export async function nudgesForMe(db: D1Database, me: Me) {
 /** My questions of the last 60 days that somebody has not answered, one per conversation, newest first. */
 export async function unanswered(db: D1Database, me: Me) {
   const cutoff = await historyCutoff(db, me.account_id), since = [new Date(Date.now() - 60 * 86400_000).toISOString(), cutoff ?? ''].sort().at(-1)!;
-  const rows = (await db.prepare(`select m.id, m.thread_id, m.created_at, m.deadline, substr(m.body, 1, 300) as body, rm.address, p.id as pid, p.handle, g.n, g.last_at ${OPEN} and m.created_at >= ?2 and (m.intent <> 'info' or m.deadline is not null or instr(m.body, '?') > 0 or g.n > 0) order by m.id desc limit 300`).bind(me.id, since).all<Row & { thread_id: string; deadline: string | null; body: string; address: string | null }>()).results;
+  const rows = (await db.prepare(`select m.id, m.thread_id, m.created_at, m.deadline, substr(m.body, 1, 300) as body, rm.address, p.id as pid, p.handle, g.n, g.last_at ${OPEN} and m.created_at >= ?2 and (m.intent <> 'info' or m.deadline is not null or instr(m.body, '?') > 0 or g.n > 0) order by m.id desc, p.handle limit 300`).bind(me.id, since).all<Row & { thread_id: string; deadline: string | null; body: string; address: string | null }>()).results;
   const by = new Map<string, typeof rows>();
   for (const r of rows) { const l = by.get(r.thread_id); if (!l) by.set(r.thread_id, [r]); else if (l[0]!.id === r.id) l.push(r); }
   return [...by.values()].slice(0, 30).map((l) => { const m = l[0]!; return { message_id: Number(m.id), thread_id: m.thread_id, topic: m.address, at: m.created_at, deadline: m.deadline, overdue: !!m.deadline && m.deadline < nowIso(), body: m.body, ...(l.length > PEOPLE ? { people: l.slice(0, PEOPLE).map((r) => r.handle), times: 0, last_at: null, can: false, from: null } : stateOf(l)) }; });

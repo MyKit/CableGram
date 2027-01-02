@@ -16,7 +16,7 @@ import { parsePresence, type Presence } from './presence.js';
 import { loadTopics } from './routing.js';
 import { classify, screenText } from './screen.js';
 import { getRuntimeEnv, loadSecurity } from './settings.js';
-import { HttpError, nowIso, parseJson, untilNext, uuid } from './util.js';
+import { HttpError, assertNoChatKey, nowIso, parseJson, untilNext, uuid } from './util.js';
 import { wake } from './wake.js';
 import { blockEverywhere, joinByAddress } from './topics.js';
 
@@ -42,6 +42,8 @@ export const Rules = z.object({
 export type Rules = z.infer<typeof Rules>;
 
 const toRules = (r: any): Rules | null => (r?.kinds == null ? null : { expires_at: r.expires_at ?? null, topics: parseJson(r.topics, []), about: r.about ?? '', allow_groups: !!r.allow_groups, kinds: parseJson(r.kinds, {}) });
+/** Whether these rules leave somebody free to bring me into a topic, where my rules for single messages do not apply. */
+export const mayGroup = (row: unknown) => { const r = toRules(row); return !r || (r.allow_groups && !r.topics.length && !Object.values(r.kinds).includes('reject')); };
 export const whoMay = (p: Presence): 'contacts' | 'anyone' => p.directory.who ?? (getRuntimeEnv()?.FIRST_CONTACT === 'open' ? 'anyone' : 'contacts');
 
 interface Written { subject?: string; body: string; items: unknown[]; answers?: unknown[]; metadata?: unknown; topic?: string }
@@ -143,6 +145,7 @@ export async function requestConnection(db: D1Database, me: Me, raw: unknown, ma
   await endExpired(db, me.id);
   const rel = await db.prepare(`select (select status from contacts where owner_id = ?1 and contact_id = ?2) as theirs, (select status from contacts where owner_id = ?2 and contact_id = ?1) as mine`).bind(to.id, me.id).first<{ theirs: string | null; mine: string | null }>();
   if (rel?.theirs === 'blocked') throw unknown(); // looks like nobody is there, as everywhere else
+  await assertWall(db, me, [to.id]);
   if (rel?.mine === 'blocked') throw new HttpError(409, 'you_blocked_them', `you blocked @${handle}; unblock them first`);
   if (rel?.theirs === 'allowed') { await db.prepare(`insert or ignore into contacts (owner_id, contact_id, status, created_at) values (?1,?2,'allowed',?3)`).bind(me.id, to.id, nowIso()).run(); return { status: 'connected', with: handle }; }
   // They already asked me: both want it.
@@ -174,6 +177,8 @@ export async function decideRequest(db: D1Database, me: Me, id: string, raw: unk
   const r = await db.prepare(`select q.id, q.from_id, q.qa, q.status, p.handle, p.account_id from connection_requests q join participants p on p.id = q.from_id where q.id = ?1 and q.to_id = ?2`).bind(id, me.id).first<{ id: string; from_id: string; qa: string; status: string; handle: string; account_id: string | null }>();
   if (!r) throw new HttpError(404, 'not_found', 'no such request');
   if (d.action === 'ask' && !d.question) throw new HttpError(422, 'question_required', 'write the question');
+  // Rejecting, holding and blocking stay possible; only what lets words or people through is checked.
+  if (d.action === 'approve' || d.action === 'ask') await assertWall(db, me, [r.from_id]);
   const rules = d.action === 'approve' && d.rules ? await checkRules(db, me, d.rules) : null;
   const qa = parseJson<{ q: string; a: string | null }[]>(r.qa, []);
   if (d.action === 'ask') { if (qa.length >= 5) throw new HttpError(422, 'too_many_questions', 'you already asked five questions; approve, hold or reject'); if (qa.at(-1)?.a === null) throw new HttpError(409, 'waiting_for_answer', 'your last question is not answered yet'); qa.push({ q: d.question!, a: null }); }
@@ -198,6 +203,8 @@ export async function answerRequest(db: D1Database, me: Me, id: string, text: st
   const r = await db.prepare(`select q.qa, q.status, q.to_id, p.handle, p.account_id from connection_requests q join participants p on p.id = q.to_id where q.id = ?1 and q.from_id = ?2 and q.status in ('asked','held')`).bind(id, me.id).first<{ qa: string; status: string; to_id: string; handle: string; account_id: string | null }>();
   const qa = parseJson<{ q: string; a: string | null }[]>(r?.qa, []);
   if (!r || qa.at(-1)?.a !== null) throw new HttpError(404, 'not_found', 'there is no open question on this request');
+  await assertWall(db, me, [r.to_id]);
+  assertNoChatKey(answer);
   qa.at(-1)!.a = answer;
   const u = await db.prepare(`update connection_requests set status = case when status = 'held' then 'held' else 'pending' end, qa = ?2, updated_at = ?3 where id = ?1 and status = ?4 and qa = ?5`).bind(id, JSON.stringify(qa), nowIso(), r.status, r.qa).run();
   if (!u.meta.changes) throw new HttpError(409, 'already_decided', 'this request was already decided');

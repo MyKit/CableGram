@@ -1,6 +1,6 @@
 import { SendMessage, canonicalContent, type Message, type InboxMessage } from '@cablegram/protocol';
 import { tag } from './legacy.js';
-import { HttpError, nowIso, parseJson, sha256Hex, uuid, safeError } from './util.js';
+import { HttpError, assertNoChatKey, nowIso, parseJson, sha256Hex, uuid, safeError } from './util.js';
 import { hit } from './db.js';
 import { notifyRecipients } from './notify.js';
 import { assertWithin, historyCutoff, record, reserve, release } from './plans.js';
@@ -66,7 +66,7 @@ export async function assertMember(db: D1Database, threadId: string, participant
 }
 
 /** An open thread whose only participants are exactly these two people, most recently active first. */
-async function findDirectThread(db: D1Database, a: string, b: string): Promise<string | null> {
+export async function findDirectThread(db: D1Database, a: string, b: string): Promise<string | null> {
   // Start from the sender's memberships (indexed), never from the whole threads table.
   const r = await db.prepare(
     `select t.id from thread_participants pa
@@ -127,6 +127,7 @@ async function replay(db: D1Database, me: Me, prior: any, input: ReturnType<type
 }
 
 export async function sendMessage(db: D1Database, me: Me, rawInput: unknown, opts: { maxUnsolicitedPerDay?: number; waitUntil?: (p: Promise<unknown>) => void; /** Server-originated message (bookings): skips the stranger limit, routing and generic notifications. */ system?: boolean; /** The person said yes to this message, so it may also accept a waiting request. */ approved?: boolean; /** The metadata was built by the server, so it may carry the server's own markers. */ trusted?: boolean; /** The id of my own topic this is written from. */ fromTopic?: string } = {}): Promise<SendResult> {
+  assertNoChatKey(rawInput);
   const input = SendMessage.parse(await resolveAddressed(db, me, rawInput));
   // "cablegram.*" marks what the server itself knows (a booking, a promise, written by the person). Nobody else may set it.
   if (!opts.system && !opts.trusted) input.metadata = Object.fromEntries(Object.entries(input.metadata).filter(([k]) => !/^(cablegram|parley)\./i.test(k)));
@@ -359,8 +360,8 @@ export async function readInbox(db: D1Database, me: Me, p: InboxParams): Promise
     if (p.all || only) return;
     const ids = await claimForRouting(db, me);
     for (const id of ids) {
-      const row = await db.prepare(`select ${MSG_COLS}, t.subject, case when c.status = 'allowed' then 'contact' else 'unknown' end as sender_trust ${MSG_FROM} join threads t on t.id = m.thread_id left join contacts c on c.owner_id = ?2 and c.contact_id = m.sender_id where m.id = ?1`).bind(id, me.id).first<any>();
-      if (row) toRoute.push({ ...toMessage(row), sender_trust: row.sender_trust, subject: row.subject });
+      const row = await db.prepare(`select ${MSG_COLS}, t.subject, case when c.status = 'allowed' then 'contact' else 'unknown' end as sender_trust, c.status as rel ${MSG_FROM} join threads t on t.id = m.thread_id left join contacts c on c.owner_id = ?2 and c.contact_id = m.sender_id where m.id = ?1`).bind(id, me.id).first<any>();
+      if (row && row.rel !== 'blocked') toRoute.push({ ...toMessage(row), sender_trust: row.sender_trust, subject: row.subject });
     }
   };
 
@@ -455,20 +456,21 @@ async function afterSend(db: D1Database, me: Me, message: Message, emergency: bo
   await Promise.allSettled(hooks.map((h) => h()));
 }
 
-const THREAD_SELECT = `select t.id, t.subject, t.status, c.handle as created_by, t.created_at, t.updated_at, (select r.address from topic_rooms r where r.thread_id = t.id) as topic_address,
-  (select count(*) from messages m where m.thread_id = t.id) as message_count,
+/** `me`: the parameter with the person who looks. What was written before they came is not counted. */
+const threadSelect = (me: string) => `select t.id, t.subject, t.status, c.handle as created_by, t.created_at, t.updated_at, (select r.address from topic_rooms r where r.thread_id = t.id) as topic_address,
+  (select count(*) from messages m where m.thread_id = t.id and m.id > coalesce((select since_id from thread_participants s where s.thread_id = t.id and s.participant_id = ${me}), 0)) as message_count,
   (select group_concat(p.handle, ',') from thread_participants x join participants p on p.id = x.participant_id where x.thread_id = t.id) as participants
   from threads t join participants c on c.id = t.created_by`;
 const toThread = ({ topic_address, ...r }: any) => ({ ...r, ...(topic_address ? { topic_address } : {}), message_count: Number(r.message_count), participants: String(r.participants ?? '').split(',').filter(Boolean).sort() });
 
 export async function listThreads(db: D1Database, me: Me, status?: string, limit = 50) {
-  const rows = (await db.prepare(`${THREAD_SELECT} where t.id in (select thread_id from thread_participants where participant_id = ?1) and (?2 is null or t.status = ?2) order by t.updated_at desc limit ?3`).bind(me.id, status ?? null, Math.min(limit, 200)).all<any>()).results;
+  const rows = (await db.prepare(`${threadSelect('?1')} where t.id in (select thread_id from thread_participants where participant_id = ?1) and (?2 is null or t.status = ?2) order by t.updated_at desc limit ?3`).bind(me.id, status ?? null, Math.min(limit, 200)).all<any>()).results;
   return rows.map(toThread);
 }
 
 export async function getThread(db: D1Database, me: Me, id: string) {
   await assertMember(db, id, me.id);
-  return toThread(await db.prepare(`${THREAD_SELECT} where t.id = ?1`).bind(id).first());
+  return toThread(await db.prepare(`${threadSelect('?2')} where t.id = ?1`).bind(id, me.id).first());
 }
 
 /** The newest `limit` messages of a thread (oldest first), optionally only those before `beforeSeq`. */
@@ -490,12 +492,13 @@ export async function getMessages(db: D1Database, me: Me, id: string, afterSeq =
 export async function verifyThread(db: D1Database, me: Me, id: string) {
   await assertMember(db, id, me.id);
   const rows = (await db.prepare(`select ${MSG_COLS} ${MSG_FROM} where m.thread_id = ?1 order by m.seq`).bind(id).all<any>()).results.map(toMessage);
+  const since = (await db.prepare(`select since_id from thread_participants where thread_id = ?1 and participant_id = ?2`).bind(id, me.id).first<{ since_id: number }>())?.since_id ?? 0, count = rows.filter((m) => Number(m.id) > since).length;
   let prev = 'GENESIS';
   for (const m of rows) {
-    if (m.prev_hash !== prev || m.hash !== (await hashMessage(prev, m))) return { ok: false, broken_at_seq: m.seq, count: rows.length };
+    if (m.prev_hash !== prev || m.hash !== (await hashMessage(prev, m))) return { ok: false, broken_at_seq: m.seq, count };
     prev = m.hash;
   }
-  return { ok: true, count: rows.length, head_hash: prev };
+  return { ok: true, count, head_hash: prev };
 }
 
 export async function listContacts(db: D1Database, me: Me) {

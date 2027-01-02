@@ -7,6 +7,7 @@ import { nowIso, randomToken, sha256Hex } from './util.js';
 import { closeRooms } from './topics.js';
 
 export async function eraseAccount(db: D1Database, accountId: string) {
+  const guardian = (await db.prepare(`select guardian_email from guardian_consents where account_id = ?1`).bind(accountId).first<{ guardian_email: string }>())?.guardian_email ?? '';
   const id = (await db.prepare(`select id from participants where account_id = ?1 and kind <> 'service' limit 1`).bind(accountId).first<{ id: string }>())?.id ?? '';
   await db.batch([
     ...closeRooms(db, id),
@@ -17,7 +18,7 @@ export async function eraseAccount(db: D1Database, accountId: string) {
     db.prepare(`delete from connection_requests where from_id = ?1 or to_id = ?1`).bind(id),
     db.prepare(`delete from contact_rules where owner_id = ?1 or contact_id = ?1`).bind(id),
     db.prepare(`delete from push_subscriptions where account_id = ?1`).bind(accountId),
-    db.prepare(`update participants set disabled = 1, account_id = null, token_hash = ?2 where id = ?1`).bind(id, await sha256Hex(randomToken('dead_'))),
+    db.prepare(`update participants set disabled = 1, account_id = null, display_name = 'Deleted account', token_hash = ?2 where id = ?1`).bind(id, await sha256Hex(randomToken('dead_'))),
     db.prepare(`delete from contacts where owner_id = ?1`).bind(id),
     db.prepare(`delete from destinations where participant_id = ?1`).bind(id),
     db.prepare(`delete from message_routes where participant_id = ?1`).bind(id),
@@ -60,6 +61,8 @@ export async function eraseAccount(db: D1Database, accountId: string) {
     db.prepare(`delete from nudges where from_id = ?1 or to_id = ?1`).bind(id),
     db.prepare(`delete from email_prefs where account_id = ?1`).bind(accountId),
     db.prepare(`delete from mail_log where account_id = ?1 or to_email = (select email from accounts where id = ?1)`).bind(accountId),
+    db.prepare(`delete from mail_log where kind like 'guardian%' and to_email = ?1`).bind(guardian),
+    db.prepare(`update consents set ip_hash = null, user_agent = '' where account_id = ?1`).bind(accountId),
     db.prepare(`delete from mail_optout where account_id = ?1`).bind(accountId),
     db.prepare(`delete from suspensions where account_id = ?1`).bind(accountId),
     db.prepare(`delete from verified_domains where account_id = ?1`).bind(accountId),

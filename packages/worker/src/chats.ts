@@ -15,6 +15,7 @@ import { listRooms, roomFor } from './topics.js';
 import { HttpError, nowIso, parseJson, randomToken, sha256Hex, uuid } from './util.js';
 
 const MAX_CHATS = 100, MAX_UNSAVED = 30;
+const tooMany = () => new HttpError(409, 'limit_reached', `at most ${MAX_CHATS} chats; remove one you no longer use`);
 export const EVERY = [5, 10, 15, 30, 60, 120, 240] as const;
 export const HOURS = [1, 2, 4, 8, 12, 24, 72, 168] as const;
 const DEFAULT_EVERY = 15, DEFAULT_HOURS = 8;
@@ -72,7 +73,7 @@ export async function findChats(db: D1Database, accountId: string, o: { name?: s
 
 /** Handoffs that wait for exactly this chat and were not opened yet. */
 export const waitingFor = async (db: D1Database, chatId: string) => (await db.prepare(`select h.id, h.title, h.from_agent, f.name as from_chat, h.created_at from handoffs h left join chats f on f.id = h.from_chat_id where h.to_chat_id = ?1 and h.loaded_at is null and h.revoked_at is null and h.expires_at > ?2 order by h.created_at desc limit 10`).bind(chatId, nowIso()).all<{ id: string; title: string; from_agent: string; from_chat: string | null; created_at: string }>()).results;
-const canHandOff = (me: Me) => !me.scopes || me.scopes.includes('handoffs');
+export const canHandOff = (me: Me) => !me.scopes || me.scopes.includes('handoffs');
 
 /** What a check tells the chat about itself: work that waits for it, and whether the timer should go on. */
 export async function chatNews(db: D1Database, me: Me, c: Chat) {
@@ -156,7 +157,7 @@ export async function saveChat(db: D1Database, me: Me, raw: unknown) {
   }));
   const [old] = slug && slug !== chat.slug ? await findChats(db, account, { name: slug, app: chat.app, not: chat.id }).then((l) => l.filter((c) => c.slug === slug && c.app === chat.app)) : [];
   if (old && !a.replace) throw new HttpError(409, 'name_taken', `Another chat in ${chat.app} is already called "${old.name}". Choose another name, or use replace=true if this chat should take its place: the older chat then loses its access.`);
-  if (!chat.saved_at && !old && (await savedChats(db, account)).length >= MAX_CHATS) throw new HttpError(409, 'limit_reached', `at most ${MAX_CHATS} chats; remove one you no longer use`);
+  if (!chat.saved_at && !old && (await savedChats(db, account)).length >= MAX_CHATS) throw tooMany();
   if (old) {
     // This chat becomes the older one: same handoffs, new key.
     await db.batch([db.prepare(`delete from chats where id = ?1`).bind(chat.id), db.prepare(`update chats set key_hash = ?2, check_state = case when check_state is null then null else 'stopped' end where id = ?1`).bind(old.id, await sha256Hex(a.chat_key)), db.prepare(`update handoffs set to_chat_id = ?2 where to_chat_id = ?1`).bind(chat.id, old.id), db.prepare(`update handoffs set taken_by = ?2 where taken_by = ?1`).bind(chat.id, old.id)]);
@@ -211,7 +212,7 @@ export async function scheduleChecks(db: D1Database, me: Me, raw: unknown) {
   if (a.action === 'stop' || a.action === 'pause') return setChecks(db, me.account_id!, c.id, a.action === 'stop' ? 'stopped' : 'paused');
   needsYes(a.master_approved, 'Automatic checks');
   if (a.action === 'resume') return setChecks(db, me.account_id!, c.id, 'on');
-  if (!c.saved_at) await db.prepare(`update chats set saved_at = ?2 where id = ?1`).bind(c.id, nowIso()).run();
+  if (!c.saved_at && !(await db.prepare(`update chats set saved_at = ?2 where id = ?1 and (select count(*) from chats where account_id = ?3 and saved_at is not null) < ${MAX_CHATS}`).bind(c.id, nowIso(), me.account_id).run()).meta.changes) throw tooMany();
   await logActivity(db, me.account_id, 'agent', 'chat_checks_started', { app: c.app });
   return startChecks(db, c, a.chat_key, a.every_minutes ?? c.check_every ?? DEFAULT_EVERY, a.for_hours ?? c.check_hours ?? DEFAULT_HOURS);
 }

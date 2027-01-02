@@ -60,7 +60,7 @@ export function advise(
 }
 
 const YES_NO = /^\s*(can|could|would|will|do|does|did|are|is|am|should|shall|have|has|may|might|want|wanna)\b[^?]*\?/i;
-const EITHER = /([^?.,;:]{2,40})\s+or\s+([^?.,;:]{2,40})\?/i;
+const EITHER = /([^?.,;:]{2,40}) or ([^?.,;:]{2,40})\?/i;
 
 /** Hot buttons for whatever decision the master has to make about a message. Pure suggestion, always shown with a recommended option where one is safe. */
 export function quickReplies(m: { body: string; items: { text: string }[]; subject?: string }, a: Advice): QuickReply[] {
@@ -72,7 +72,8 @@ export function quickReplies(m: { body: string; items: { text: string }[]; subje
     case 'no_reply_needed': return [{ label: 'OK, no reply', does: 'mark handled', recommended: true }, { label: 'Reply anyway', does: 'ask the master what to say' }];
     default: break;
   }
-  const text = [...m.items.map((i) => i.text), m.body].join(' ');
+  // Single blanks and a fixed length first: matched against raw text, a long run of blanks would take minutes.
+  const text = [...m.items.map((i) => i.text.slice(0, 2000)), m.body.slice(0, 2000)].join(' ').replace(/\s+/g, ' ').slice(0, 4000);
   const either = EITHER.exec(text);
   if (either) return [{ label: either[1]!.trim(), does: `answer "${either[1]!.trim()}"` }, { label: either[2]!.trim(), does: `answer "${either[2]!.trim()}"` }, { label: 'Something else', does: 'ask the master for their answer' }];
   if (YES_NO.test(m.items[0]?.text ?? '') || YES_NO.test(m.body)) {

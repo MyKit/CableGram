@@ -19,12 +19,18 @@ const RULES: Array<[RegExp, string]> = [
   [/[A-Za-z0-9+/]{120,}={0,2}/, 'contains a long encoded blob'],
 ];
 
+/** The text as a person reads it: full-width and other look-alike forms become plain letters, invisible characters go. */
+const readable = (s: string) => s.normalize('NFKC').replace(/\p{Cf}/gu, '');
+/** Direction isolates and invisible "tag" letters. The flags of England, Scotland and Wales are written with tag letters too. */
+const invisible = (s: string) => /[\u2066-\u2069]|[\u{E0000}-\u{E007F}]/u.test(s.replace(/\u{1F3F4}[\u{E0020}-\u{E007E}]{1,6}\u{E007F}/gu, ''));
+
 export type Kind = 'greeting' | 'availability' | 'risky' | 'other';
 const RISKY = /[$€£₹]|\b(pay|payment|invoice|price|quote|budget|salary|contract|agreement|sign|nda|legal|lawsuit|buy|purchase|wire|transfer|refund|password|passcode|otp|token|api key|credentials?|bank|account number|ssn|confidential)\b/i;
 const GREETING = /\b(hi|hello|hey|heya|hiya|yo|hola|namaste|good (morning|afternoon|evening|day)|how are (you|u)|how'?s it going|what'?s up|how do you do|thanks|thank you)\b/i;
 const AVAILABILITY = /\b(available|avail|free|busy|around|online|reachable|got a (minute|sec|moment)|have a (minute|moment)|are you there|when are you free)\b/i;
 /** Rough triage of a message. Used only to suggest an action; a mixed message with real questions counts as 'other'. */
-export function classify(text: string, hasItems: boolean): Kind {
+export function classify(raw: string, hasItems: boolean): Kind {
+  const text = readable(raw);
   if (RISKY.test(text)) return 'risky';
   const short = text.trim().length <= 300;
   if (short && !hasItems && AVAILABILITY.test(text)) return 'availability';
@@ -41,6 +47,8 @@ export interface Screen {
 export function screenText(parts: string[]): Screen {
   const text = parts.join('\n');
   const reasons = new Set<string>();
-  for (const [re, reason] of RULES) if (re.test(text)) reasons.add(reason);
+  const clear = readable(text);
+  for (const [re, reason] of RULES) if (re.test(text) || re.test(clear)) reasons.add(reason);
+  if (invisible(text)) reasons.add('contains hidden or direction-control characters');
   return { suspicious: reasons.size > 0, reasons: [...reasons], has_links: /https?:\/\/|www\./i.test(text) };
 }

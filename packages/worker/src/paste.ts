@@ -11,7 +11,7 @@ import { screenText } from './screen.js';
 import { HttpError } from './util.js';
 
 /** Other people's text must not be able to imitate our markers. */
-const quote = (s: string) => s.replace(/[=]{3,}/g, '==').replace(/\r\n?/g, '\n').split('\n').map((l) => '> ' + l).join('\n');
+const quote = (s: string) => s.replace(/[=]{3,}/g, '==').split(/\r\n?|[\n\v\f\u0085\u2028\u2029]/).map((l) => '> ' + l).join('\n');
 const MAX = 20;
 
 export async function pasteInbox(db: D1Database, me: Me) {

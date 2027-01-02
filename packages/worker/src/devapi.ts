@@ -9,7 +9,7 @@ import { seal, unseal } from './seal.js';
 import { getRuntimeEnv } from './settings.js';
 import { z } from 'zod';
 import { assertCap, capLimit, insertCapped, assertFeature, assertWithin, hasFeature, record } from './plans.js';
-import { validateWebhookUrl } from './notify.js';
+import { fetchPublic, validateWebhookUrl } from './notify.js';
 import { loadBrand } from './settings.js';
 import { HttpError, hmacHex, nowIso, parseJson, randomToken, sha256Hex, untilNext, uuid, safeError } from './util.js';
 import { hit } from './db.js';
@@ -140,7 +140,7 @@ async function deliver(db: D1Database, ep: { id: string; url: string; secret: st
   }
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      const r = await fetch(ep.url, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/json', 'user-agent': 'CableGram-Webhooks/1.0', 'x-event-type': event, 'x-delivery-id': id, 'x-signature': await signPayload(secret, body) }, body, signal: AbortSignal.timeout?.(8000) });
+      const r = await fetchPublic(ep.url, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/json', 'user-agent': 'CableGram-Webhooks/1.0', 'x-event-type': event, 'x-delivery-id': id, 'x-signature': await signPayload(secret, body) }, body, signal: AbortSignal.timeout?.(8000) });
       status = r.status;
       if (r.ok) {
         await db.prepare(`update webhook_deliveries set status = 'delivered', attempts = ?2, response_status = ?3, delivered_at = ?4 where id = ?1`).bind(id, attempt, status, nowIso()).run();

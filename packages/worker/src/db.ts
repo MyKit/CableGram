@@ -95,6 +95,11 @@ export async function hit(db: D1Database, key: string, max: number, windowSec: n
   return (row?.n ?? 0) <= max;
 }
 
+/** Gives one back, for something that did not happen after all. */
+export async function unhit(db: D1Database, key: string, windowSec: number) {
+  await db.prepare(`update throttle set n = n - 1 where k = ?1 and w = ?2 and n > 0`).bind(key, Math.floor(Math.floor(Date.now() / 1000) / windowSec) * windowSec).run();
+}
+
 /** Reads the current counter without incrementing it. */
 export async function over(db: D1Database, key: string, max: number, windowSec: number): Promise<boolean> {
   const w = Math.floor(Math.floor(Date.now() / 1000) / windowSec) * windowSec;

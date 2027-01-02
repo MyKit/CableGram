@@ -56,7 +56,7 @@ describe('the whole flow', () => {
     expect(n.status).toBe(200);
     expect((await t.tool(n.body.access_token)('cablegram_whoami')).isError).toBe(false);
     const list = (await ann.web('GET', '/api/connections')).body.connections;
-    expect(list[0]).toMatchObject({ name: 'Claude', scopes: EVERYDAY.split(' '), extra: [] });
+    expect(list[0]).toMatchObject({ name: 'Claude (claude.example)', scopes: EVERYDAY.split(' '), extra: [] });
     expect((await eve.web('DELETE', '/api/connections/' + list[0].id)).status).toBe(404);
     expect((await ann.web('DELETE', '/api/connections/' + list[0].id)).status).toBe(200);
     expect((await t.tool(n.body.access_token)('cablegram_whoami')).status).toBe(401);
@@ -204,13 +204,13 @@ describe('connecting without a page in between', () => {
   const page = async (r: Response) => { expect(r.status).toBe(200); const html = await r.text(); expect(html).toContain('>Connect</button>'); expect(html).not.toContain('type="radio"'); return html; };
   it('known apps connect at once when the person started it, with the everyday permissions, and the person is told', async () => {
     for (const h of [{ 'sec-fetch-site': 'none' }, { 'sec-fetch-site': 'cross-site', referer: 'https://claude.ai/' }] as Record<string, string>[]) expect(straight((await start({ cookie: ann.cookie, ...h })).r)).toBe(true);
-    for (const redirect of ['https://antigravity.google/oauth-callback', 'http://localhost:4321/cb', 'cursor://anysphere.cursor-mcp/oauth/callback', 'https://chatgpt.com/connector_platform_oauth_redirect']) expect(straight((await start({ cookie: ann.cookie, 'sec-fetch-site': 'none' }, { redirect })).r), redirect).toBe(true);
+    for (const redirect of ['https://antigravity.google/oauth-callback', 'cursor://anysphere.cursor-mcp/oauth/callback', 'https://chatgpt.com/connector_platform_oauth_redirect']) expect(straight((await start({ cookie: ann.cookie, 'sec-fetch-site': 'none' }, { redirect })).r), redirect).toBe(true);
     expect(JSON.parse((t.db.raw.prepare('select scopes from oauth_codes order by rowid desc limit 1').get() as any).scopes)).toEqual(EVERYDAY.split(' '));
     expect((await ann.web('GET', '/api/activity?limit=5')).body.activity.some((a: any) => a.action === 'app_connected')).toBe(true);
   });
   it('a link on another website, an unknown app, or a borrowed name always gets the page', async () => {
     for (const h of [{}, { 'sec-fetch-site': 'cross-site' }, { 'sec-fetch-site': 'cross-site', referer: 'https://evil.example/claude.ai/' }, { 'sec-fetch-site': 'cross-site', referer: 'http://claude.ai/' }, { 'sec-fetch-site': 'same-origin' }, { 'sec-fetch-site': 'same-site', referer: 'nonsense' }] as Record<string, string>[]) await page((await start({ cookie: ann.cookie, ...h })).r);
-    for (const redirect of ['https://evil.example/cb', 'https://claude.ai.evil.example/cb', 'https://notclaude.ai/cb', 'https://evil.example/https://claude.ai/', 'evilapp://claude.ai/', 'https://claude.ai:8443/cb', 'https://vscode.dev/other']) await page((await start({ cookie: ann.cookie, 'sec-fetch-site': 'none', referer: redirect }, { redirect, name: 'Claude' })).r);
+    for (const redirect of ['https://evil.example/cb', 'https://claude.ai.evil.example/cb', 'https://notclaude.ai/cb', 'https://evil.example/https://claude.ai/', 'evilapp://claude.ai/', 'https://claude.ai:8443/cb', 'https://vscode.dev/other', 'http://localhost:4321/cb']) await page((await start({ cookie: ann.cookie, 'sec-fetch-site': 'none', referer: redirect }, { redirect, name: 'Claude' })).r);
   });
   it('signing in on the way still counts as started by the person, but only for that very request', async () => {
     const { url, r } = await start({ 'sec-fetch-site': 'none' });

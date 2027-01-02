@@ -265,7 +265,7 @@ export async function applyRoute(db: D1Database, me: Me, msg: Message, senderId:
   await activity(db, me.account_id, 'agent', 'message_routed', { from: msg.sender, topic: topic?.slug ?? null, destination: args.destination ?? (topic ? 'by topic' : 'default'), reason: args.reason ?? '' });
   const rel = await db.prepare(`select status from contacts where owner_id = ?1 and contact_id = ?2`).bind(me.id, senderId).first<{ status: string }>();
   await wake(getRuntimeEnv(), [me.id]); // the agent it now belongs to may be waiting
-  if (topic) await autoReply(db, me, topic, msg, rel?.status === 'allowed' || topic.access === 'anyone', send);
+  if (topic && rel?.status !== 'blocked') await autoReply(db, me, topic, msg, rel?.status === 'allowed' || topic.access === 'anyone', send);
   return { topic: topic?.slug ?? null, destination_id: dest };
 }
 

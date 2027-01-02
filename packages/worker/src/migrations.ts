@@ -163,6 +163,19 @@ export const MIGRATIONS: Migration[] = [
       `create index if not exists nudges_from on nudges (from_id)`,
     ],
   },
+  {
+    // What a wake-up was set up with, so that it ends together with it: 'web' (the person), 'token' (the main token) or the id of an extra agent.
+    version: 24, name: 'listener_origin', sql: [
+      `alter table listeners add column made_with text`,
+    ],
+  },
+  {
+    // What administrators did, kept apart from their accounts: who did it stays known when the account is deleted.
+    version: 25, name: 'admin_records', sql: [
+      `create table if not exists admin_records (id integer primary key autoincrement, at text not null, admin_email text not null, action text not null, detail text not null default '{}')`,
+      `insert into admin_records (at, admin_email, action, detail) select x.at, a.email, x.action, x.detail from activity x join accounts a on a.id = x.account_id where x.action = 'admin_action' order by x.id`,
+    ],
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

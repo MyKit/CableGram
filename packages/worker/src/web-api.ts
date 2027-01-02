@@ -23,8 +23,9 @@ import { INDEX_HTML } from './ui.generated.js';
 import { screenText } from './screen.js';
 import { loadBrand, loadSecurity } from './settings.js';
 import { loadPresence, parsePresence } from './presence.js';
-import { canConfirmByEmail, mustVerifyEmail, resendVerification, sendVerificationEmail, quietly, sendLoginCode, useLoginCode, alreadyMember, cutOff, markVerified, rememberSignup } from './account.js';
+import { canConfirmByEmail, mustVerifyEmail, resendVerification, sendVerificationEmail, quietly, sendLoginCode, useLoginCode, alreadyMember, adminSignup, cutOff, markVerified, rememberSignup } from './account.js';
 import { canSendEmail } from './email.js';
+import { endListenersOf } from './listeners.js';
 import { fromOurPages } from './legacy.js';
 import { loadSignup } from './settings.js';
 import { recordConsent } from './privacy.js';
@@ -87,16 +88,23 @@ export async function createAccount(c: AppCtx, raw: any): Promise<{ accountId: s
   if (!social && !(await canConfirmByEmail(c.env))) throw new HttpError(503, 'email_unavailable', 'signing up with an email address is not possible right now; use Continue with Google or GitHub');
   if (RESERVED_HANDLES.has(body.username) || body.username.startsWith('cablegram-') || body.username.startsWith((await loadBrand(db, c.env)).name.toLowerCase().replace(/[^a-z0-9]/g, '') + '-')) throw new HttpError(422, 'reserved_handle', 'that username is reserved');
   // A form cannot prove who owns an address. Once the first administrator exists, the others must arrive with a proven email.
-  if (!social && (await claimsAdminEmail(db, c.env, body.email))) throw new HttpError(403, 'prove_email', 'this address needs proof: use Continue with Google or GitHub to create the account');
+  const admin = !social && (await claimsAdminEmail(db, c.env, body.email)), byMail = (await loadSecurity(db, c.env)).require_email_verification;
+  if (admin && !byMail) throw new HttpError(403, 'prove_email', 'this address needs proof: use Continue with Google or GitHub to create the account');
   if (await db.prepare(`select 1 as x from participants where handle = ?1`).bind(body.username).first()) throw new HttpError(409, 'handle_taken', 'that username is already taken');
   // "maya_launch" is how the topic "launch" of "maya" is written.
   const like = splitAddress(body.username);
   if (like && (await db.prepare(`select 1 as x from participants where handle = ?1`).bind(like.owner).first())) throw new HttpError(409, 'handle_taken', 'that username is already taken');
   await assertSeat(db, c.env);
+  // As for an address that has an account: the form does not tell, its owner gets a mail.
+  if (admin) {
+    await hashPassword(body.password);
+    await quietly(c, adminSignup(c, body.email));
+    return { accountId: '', body: { verify_email: { email: body.email, sent: true } } };
+  }
   const there = await db.prepare(`select id from accounts where email = ?1`).bind(body.email).first<{ id: string }>();
   if (there) {
     // Where addresses are confirmed by email, the form answers as usual and the owner of the address gets the news instead.
-    if (social || !(await loadSecurity(db, c.env)).require_email_verification) throw new HttpError(409, 'email_taken', 'an account with that email already exists');
+    if (social || !byMail) throw new HttpError(409, 'email_taken', 'an account with that email already exists');
     await hashPassword(body.password); // as long as a real sign-up takes
     await quietly(c, alreadyMember(c, there.id, body.email));
     return { accountId: there.id, body: { verify_email: { email: body.email, sent: true } } };
@@ -373,13 +381,15 @@ webApi.post('/api/agents/:id/rotate-token', async (c) => {
   const token = randomToken('cbl_');
   const r = await c.env.DB.prepare(`update destinations set token_hash = ?3 where id = ?1 and participant_id = ?2`).bind(c.req.param('id'), c.get('me').id, await sha256Hex(token)).run();
   if (!r.meta.changes) throw new HttpError(404, 'not_found', 'no such agent');
+  await endListenersOf(c.env.DB, c.get('accountId'), c.req.param('id'));
   await logActivity(c.env.DB, c.get('accountId'), 'master', 'agent_token_rotated', { id: c.req.param('id') });
   return c.json({ token });
 });
 webApi.delete('/api/agents/:id', async (c) => {
   const db = c.env.DB, me = c.get('me'), id = c.req.param('id');
   await db.batch([
-    // The apps connected as this agent go with it; they must not become the main one.
+    // The apps connected as this agent go with it; they must not become the main one. So do the wake-ups it set up.
+    db.prepare(`delete from listeners where account_id = ?1 and made_with = ?2`).bind(c.get('accountId'), id),
     db.prepare(`delete from oauth_tokens where grant_id in (select id from oauth_grants where destination_id = ?1 and account_id = ?2)`).bind(id, c.get('accountId')),
     db.prepare(`delete from oauth_codes where destination_id = ?1 and account_id = ?2`).bind(id, c.get('accountId')),
     db.prepare(`update oauth_grants set revoked_at = coalesce(revoked_at, ?3) where destination_id = ?1 and account_id = ?2`).bind(id, c.get('accountId'), nowIso()),
@@ -449,6 +459,22 @@ webApi.put('/api/account/profile', async (c) => {
   return c.json({ ok: true });
 });
 
+/** The plain tables of the download: whole rows, without hashes, secrets and ids that mean nothing outside. */
+async function everythingElse(db: D1Database, accountId: string, me: string) {
+  const all = async (sql: string, json: string[] = [], id = accountId) => (await db.prepare(sql).bind(id).all<any>()).results.map((r) => { for (const k of json) if (k in r) r[k] = parseJson(r[k], null); return r; });
+  return {
+    topics: await all(`select slug, name, description, visibility, keywords, auto_reply_enabled, auto_reply_text, instructions, created_at from topics where account_id = ?1`, ['keywords']),
+    topics_of_others: await all(`select r.address, r.name, m.status, m.note, m.created_at from topic_members m join topic_rooms r on r.topic_id = m.topic_id where m.participant_id = ?1`, [], me),
+    agents: await all(`select name, description, created_at, last_seen from destinations where participant_id = ?1`, [], me),
+    handoffs: await all(`select title, from_agent, to_agent, summary, body, transcript, created_at, expires_at, loaded_at from handoffs where account_id = ?1`),
+    consents: await all(`select purpose, version, granted, at, user_agent from consents where account_id = ?1 order by id`),
+    devices: await all(`select device, created_at, last_ok_at from push_subscriptions where account_id = ?1`),
+    status: await all(`select json, updated_at from presence where account_id = ?1`, ['json']),
+    api_keys: await all(`select name, prefix, scopes, created_at, expires_at, last_used_at, revoked_at from api_keys where account_id = ?1`, ['scopes']),
+    webhooks: await all(`select url, description, events, active, created_at from webhook_endpoints where account_id = ?1`, ['events']),
+  };
+}
+
 // Everything the platform holds about the account, minus secrets (no password hash, no token hash).
 webApi.get('/api/account/export', async (c) => {
   if (!(await hit(c.env.DB, `export:${c.get('accountId')}`, 5, 3600))) throw new HttpError(429, 'too_many_requests', 'five downloads an hour; try again later', untilNext(3600)); // it reads everything
@@ -460,7 +486,7 @@ webApi.get('/api/account/export', async (c) => {
   const activity = (await db.prepare(`select at, actor, action, detail from activity where account_id = ?1 order by id`).bind(accountId).all<any>()).results.map((a) => ({ ...a, detail: parseJson(a.detail, {}) }));
   const summaries = (await db.prepare(`select at, body from summaries where account_id = ?1 order by id`).bind(accountId).all<any>()).results.map((s) => ({ at: s.at, ...parseJson<Record<string, unknown>>(s.body, {}) }));
   c.header('content-disposition', 'attachment; filename="cablegram-export.json"');
-  return c.json({ exported_at: nowIso(), account: acct, chats: (await listChats(db, accountId)).map(({ id: _i, ...x }) => x), wake_ups: (await db.prepare(`select app, topic, created_at, last_seen from listeners where account_id = ?1 and token_hash is not null`).bind(accountId).all<any>()).results, sign_in_methods: (await db.prepare(`select provider, email, created_at from social_identities where account_id = ?1`).bind(accountId).all<any>()).results, agent: { handle: me.handle, display_name: me.display_name }, policy: await loadPolicy(db, accountId), alerts: await loadNotify(db, accountId), email_alerts: await loadEmailPrefs(db, accountId), follow_ups: await listFollowUps(db, me), nudges: (await db.prepare(`select n.message_id, f.handle as "from", t.handle as "to", n.n as times, n.first_at, n.last_at from nudges n join participants f on f.id = n.from_id join participants t on t.id = n.to_id where n.from_id = ?1 or n.to_id = ?1`).bind(me.id).all<any>()).results, commitments: await listCommitments(db, me, 'all'), sealed_rounds: await listRounds(db, me), verified_domain: await domainOf(db, accountId), contacts: await listContacts(db, me), connected_apps: await listConnections(db, accountId), guardian: await guardianOf(db, accountId), conversations, activity, summaries });
+  return c.json({ exported_at: nowIso(), account: acct, chats: (await listChats(db, accountId)).map(({ id: _i, ...x }) => x), wake_ups: (await db.prepare(`select app, topic, created_at, last_seen from listeners where account_id = ?1 and token_hash is not null`).bind(accountId).all<any>()).results, sign_in_methods: (await db.prepare(`select provider, email, created_at from social_identities where account_id = ?1`).bind(accountId).all<any>()).results, agent: { handle: me.handle, display_name: me.display_name }, policy: await loadPolicy(db, accountId), alerts: await loadNotify(db, accountId), email_alerts: await loadEmailPrefs(db, accountId), follow_ups: await listFollowUps(db, me), ...(await everythingElse(db, accountId, me.id)), nudges: (await db.prepare(`select n.message_id, f.handle as "from", t.handle as "to", n.n as times, n.first_at, n.last_at from nudges n join participants f on f.id = n.from_id join participants t on t.id = n.to_id where n.from_id = ?1 or n.to_id = ?1`).bind(me.id).all<any>()).results, commitments: await listCommitments(db, me, 'all'), sealed_rounds: await listRounds(db, me), verified_domain: await domainOf(db, accountId), contacts: await listContacts(db, me), connected_apps: await listConnections(db, accountId), guardian: await guardianOf(db, accountId), conversations, activity, summaries });
 });
 
 // Deletes the login and everything private. Messages stay visible to the other participants of those conversations,
@@ -531,6 +557,7 @@ webApi.delete('/api/contacts/:handle', async (c) => {
 webApi.post('/api/agent/rotate-token', async (c) => {
   const token = randomToken('cbl_');
   await c.env.DB.prepare(`update participants set token_hash = ?1 where id = ?2`).bind(await sha256Hex(token), c.get('me').id).run();
+  await endListenersOf(c.env.DB, c.get('accountId'), 'token');
   await logActivity(c.env.DB, c.get('accountId'), 'master', 'token_rotated');
   return c.json({ token });
 });

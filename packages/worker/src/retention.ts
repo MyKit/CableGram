@@ -14,6 +14,7 @@ export async function runRetention(db: D1Database, now = Date.now()) {
     db.prepare(`delete from error_log where at < ?1`).bind(daysAgo(30, now)),
     db.prepare(`delete from webhook_deliveries where created_at < ?1`).bind(daysAgo(30, now)),
     db.prepare(`delete from activity where at < ?1`).bind(daysAgo(180, now)),
+    db.prepare(`delete from admin_records where at < ?1`).bind(daysAgo(730, now)),
     db.prepare(`delete from sessions where expires_at < ?1`).bind(n),
     db.prepare(`delete from email_tokens where expires_at < ?1`).bind(daysAgo(7, now)),
     db.prepare(`delete from email_codes where expires_at < ?1`).bind(daysAgo(1, now)),

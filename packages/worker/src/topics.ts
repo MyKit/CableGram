@@ -10,11 +10,12 @@
 import { z } from 'zod';
 import { SendMessageBase } from '@cablegram/protocol';
 import { hit } from './db.js';
-import { logActivity, sendMessage, type Me, type SendResult } from './core.js';
-import { assertWall, KINDS, Note, REJECT_DAYS, ruleKinds, type RuleKind } from './connections.js';
+import { canHandOff } from './chats.js';
+import { findDirectThread, logActivity, sendMessage, type Me, type SendResult } from './core.js';
+import { assertWall, endExpired, KINDS, mayGroup, Note, REJECT_DAYS, ruleKinds, type RuleKind } from './connections.js';
 import { isEmailVerified } from './account.js';
 import { notifyAccount } from './notify.js';
-import { assertCap, assertFeature } from './plans.js';
+import { assertCap, assertFeature, capLimit } from './plans.js';
 import type { Policy } from './policy.js';
 import { loadTopics, SLUG_RE, TopicInput, upsertTopic } from './routing.js';
 import { screenText } from './screen.js';
@@ -43,11 +44,12 @@ export function splitAddress(raw: string): { owner: string; slug: string } | nul
 }
 export const addressOf = (handle: string, slug: string) => `${handle}_${slug}`;
 
-export interface Room { topic_id: string; slug: string; name: string; description: string; visibility: string; access: string; owner_id: string; owner: string; owner_account: string; address: string; thread_id: string | null; rules: RoomRules }
-const ROOM = `select t.id as topic_id, t.slug, t.name, t.description, t.visibility, coalesce(e.access, 'contacts') as access, p.id as owner_id, p.handle as owner, p.account_id as owner_account, r.thread_id, r.settings
-  from topics t join participants p on p.account_id = t.account_id and p.kind <> 'service' and p.disabled = 0 left join topic_ext e on e.topic_id = t.id left join topic_rooms r on r.topic_id = t.id`;
-const toRoom = (r: any): Room | null => (r ? { topic_id: r.topic_id, slug: r.slug, name: r.name, description: r.description, visibility: r.visibility, access: r.access, owner_id: r.owner_id, owner: r.owner, owner_account: r.owner_account, address: addressOf(r.owner, r.slug), thread_id: r.thread_id ?? null, rules: rulesOf(r.settings) } : null);
-const roomAt = async (db: D1Database, owner: string, slug: string) => toRoom(await db.prepare(`${ROOM} where p.handle = ?1 and t.slug = ?2`).bind(owner, slug).first());
+export interface Room { topic_id: string; slug: string; name: string; description: string; visibility: string; access: string; owner_id: string; owner: string; owner_account: string; address: string; thread_id: string | null; /** The owner is suspended: nobody writes here until they are back. */ paused: boolean; rules: RoomRules }
+const ROOM = `select t.id as topic_id, t.slug, t.name, t.description, t.visibility, coalesce(e.access, 'contacts') as access, p.id as owner_id, p.handle as owner, p.account_id as owner_account, p.disabled, r.thread_id, r.settings
+  from topics t join participants p on p.account_id = t.account_id and p.kind <> 'service' left join topic_ext e on e.topic_id = t.id left join topic_rooms r on r.topic_id = t.id`;
+const toRoom = (r: any): Room | null => (r ? { topic_id: r.topic_id, slug: r.slug, name: r.name, description: r.description, visibility: r.visibility, access: r.access, owner_id: r.owner_id, owner: r.owner, owner_account: r.owner_account, address: addressOf(r.owner, r.slug), thread_id: r.thread_id ?? null, paused: !!r.disabled, rules: rulesOf(r.settings) } : null);
+const roomAt = async (db: D1Database, owner: string, slug: string) => toRoom(await db.prepare(`${ROOM} where p.handle = ?1 and t.slug = ?2 and p.disabled = 0`).bind(owner, slug).first());
+/** Also while its owner is suspended, or the conversation would lose its rules and pass for an ordinary group. */
 export const roomOfThread = async (db: D1Database, threadId: string) => toRoom(await db.prepare(`${ROOM} where r.thread_id = ?1`).bind(threadId).first());
 const memberStatus = async (db: D1Database, topicId: string, id: string) => (await db.prepare(`select status from topic_members where topic_id = ?1 and participant_id = ?2`).bind(topicId, id).first<{ status: string }>())?.status ?? null;
 
@@ -94,6 +96,7 @@ export async function saveRules(db: D1Database, me: Me, address: string, raw: un
 /** Refuses a message the topic does not take. `others` are the people in it besides the sender. */
 export async function assertRoomPost(db: D1Database, me: Me, room: Room, others: string[], m: Parameters<typeof ruleKinds>[0], fromTopic?: string) {
   const own = room.owner_id === me.id;
+  if (room.paused) throw new HttpError(403, 'topic_paused', `${room.address} is paused at the moment; nobody can write there`);
   if (!own) {
     const block = await db.prepare(`select 1 as x from contacts where owner_id = ?1 and contact_id = ?2 and status = 'blocked'`).bind(room.owner_id, me.id).first();
     if (block || (await memberStatus(db, room.topic_id, me.id)) !== 'approved') throw new HttpError(403, 'cannot_send', 'you cannot send to this topic');
@@ -148,15 +151,27 @@ export async function sendTo(db: D1Database, me: Me, raw: Record<string, any>, o
   return out;
 }
 
+/** The conversation a message to one person by username continues, if there is one. */
+export async function directThread(db: D1Database, me: Me, to?: string[]): Promise<string | null> {
+  const one = to?.length === 1 ? to[0]!.trim().replace(/^@/, '').toLowerCase() : '';
+  if (!one || (await parseTarget(db, one))) return null;
+  const p = await db.prepare(`select id from participants where handle = ?1`).bind(one).first<{ id: string }>();
+  return p ? findDirectThread(db, me.id, p.id) : null;
+}
+
 /** The rules that apply to a message of mine: those of my topics involved, otherwise my general ones. The strictest wins. */
-export async function autonomyFor(db: D1Database, me: Me, policy: Policy | null, a: { to?: string[]; thread_id?: string; from_topic?: string }): Promise<'ask_all' | 'answer_simple' | null> {
+export async function autonomyFor(db: D1Database, me: Me, policy: Policy | null, a: { to?: string[]; thread_id?: string; from_topic?: string; in_reply_to?: string }): Promise<'ask_all' | 'answer_simple' | null> {
   if (!policy) return null;
   const rooms: Room[] = [];
   if (a.from_topic) rooms.push(await myRoom(db, me, a.from_topic));
   if (a.thread_id) { const r = await roomOfThread(db, a.thread_id); if (r?.owner_id === me.id) rooms.push(r); }
   for (const x of a.to ?? []) if (x.startsWith(`${me.handle}_`)) { const t = await parseTarget(db, x), r = t && (await roomAt(db, t.owner, t.slug)); if (r) rooms.push(r); }
   const set = rooms.length ? rooms.map((r) => (r.rules.autonomy === 'inherit' ? policy.autonomy : r.rules.autonomy)) : [policy.autonomy];
-  return set.includes('ask_all') ? 'ask_all' : 'answer_simple';
+  if (set.includes('ask_all')) return 'ask_all';
+  // A direct message that was sorted into a topic is a matter of that topic too. That can only make it stricter.
+  const thread = a.thread_id ?? (await directThread(db, me, a.to));
+  const sorted = thread ? await db.prepare(`select r.settings from messages m join message_routes mr on mr.message_id = m.id and mr.participant_id = ?1 and mr.topic_id is not null left join topic_rooms r on r.topic_id = mr.topic_id where m.thread_id = ?2 and (?3 is null or m.id = ?3) order by m.id desc limit 1`).bind(me.id, thread, a.in_reply_to ? Number(a.in_reply_to) : null).first<{ settings: string | null }>() : null;
+  return rulesOf(sorted?.settings).autonomy === 'ask_all' ? 'ask_all' : 'answer_simple';
 }
 
 // ---- people --------------------------------------------------------------------------------------------------------------
@@ -178,11 +193,13 @@ async function admit(db: D1Database, room: Room, id: string) {
     await assertFeature(db, room.owner_account, 'groups');
   }
   await assertCap(db, room.owner_account, 'group_members', n);
-  const thread = await ensureRoom(db, room);
-  await db.batch([
-    setStatus(db, room.topic_id, id, 'approved'),
-    db.prepare(`insert or ignore into thread_participants (thread_id, participant_id, since_id) values (?1,?2,${room.rules.share_history ? '0' : `coalesce((select max(id) from messages), 0)`})`).bind(thread, id),
+  const thread = await ensureRoom(db, room), ts = nowIso();
+  // Counted again inside the write: many who accept at the same moment cannot all take the last place.
+  const [place] = await db.batch([
+    db.prepare(`insert into topic_members (topic_id, participant_id, status, created_at, decided_at) select ?1,?2,'approved',?3,?3 where (select count(*) from topic_members where topic_id = ?1 and status = 'approved' and participant_id <> ?2) + 2 <= ?4 on conflict (topic_id, participant_id) do update set status = 'approved', decided_at = excluded.decided_at`).bind(room.topic_id, id, ts, await capLimit(db, room.owner_account, 'group_members')),
+    db.prepare(`insert or ignore into thread_participants (thread_id, participant_id, since_id) select ?1,?2,${room.rules.share_history ? '0' : `coalesce((select max(id) from messages), 0)`} where exists (select 1 from topic_members where topic_id = ?3 and participant_id = ?2 and status = 'approved')`).bind(thread, id, room.topic_id),
   ]);
+  if (!place!.meta.changes) await assertCap(db, room.owner_account, 'group_members', Number.MAX_SAFE_INTEGER);
 }
 
 /** Asks to join `username_topic`. The answer never tells whether a topic I cannot see exists. */
@@ -193,6 +210,7 @@ export async function requestJoin(db: D1Database, me: Me, target: { owner: strin
   if (!(await hit(db, `connreq:${me.id}`, 30, 86400))) throw new HttpError(429, 'too_many_requests', 'too many requests today', untilNext(86400));
   const owner = await person(db, target.owner), unknown = () => new HttpError(422, 'unknown_recipient', `unknown recipients: ${address}`);
   if (!owner) throw unknown();
+  await endExpired(db, me.id); // a connection that has run out no longer counts
   const rel = await relation(db, owner.id, me.id);
   if (rel === 'blocked') throw unknown();
   await assertWall(db, me, [owner.id]);
@@ -228,7 +246,8 @@ export async function changePeople(db: D1Database, me: Me, address: string, raw:
     const a = splitAddress(address), room = a && (await roomAt(db, a.owner, a.slug)), now = room && (await memberStatus(db, room.topic_id, me.id));
     if (!room || now !== (action === 'leave' ? 'approved' : 'invited')) throw new HttpError(404, 'not_found', action === 'leave' ? 'you are not in that topic' : 'there is no such invitation');
     if (action === 'accept') { await admit(db, room, me.id); await tell(db, room.owner_id, room.owner_account, 'request_update', `@${me.handle} joined your topic #${room.slug}.`, me.handle, path(room.address)); return { topic: room.address, status: 'joined' }; }
-    await db.batch([db.prepare(`delete from topic_members where topic_id = ?1 and participant_id = ?2`).bind(room.topic_id, me.id), outOfThread(db, room.topic_id, me.id)]);
+    // A no is remembered, so that the same invitation does not come back at once.
+    await db.batch([action === 'decline' ? setStatus(db, room.topic_id, me.id, 'declined') : db.prepare(`delete from topic_members where topic_id = ?1 and participant_id = ?2`).bind(room.topic_id, me.id), outOfThread(db, room.topic_id, me.id)]);
     return { topic: room.address, status: action === 'leave' ? 'left' : 'declined' };
   }
   const room = await myRoom(db, me, address);
@@ -236,7 +255,9 @@ export async function changePeople(db: D1Database, me: Me, address: string, raw:
   const results: { handle: string; status: string }[] = [];
   for (const h of [...new Set(handles.map((x) => x.trim().replace(/^@/, '').toLowerCase()))]) {
     const p = await person(db, h), now = p && (await memberStatus(db, room.topic_id, p.id));
-    if (!p || p.id === me.id) { results.push({ handle: h, status: 'not_found' }); continue; }
+    // People who have nothing to do with this topic are counted, so that usernames cannot be tried out in bulk.
+    if (!now && !(await hit(db, `topiclook:${me.id}`, 200, 86400))) throw new HttpError(429, 'too_many_requests', 'too many names today', untilNext(86400));
+    if (!p || p.id === me.id) { results.push({ handle: h, status: action === 'approve' || action === 'reject' ? 'no_request' : 'not_found' }); continue; }
     if (action === 'invite') { results.push({ handle: h, status: await invite(db, me, room, p, now) }); continue; }
     if (action === 'approve') {
       if (now !== 'waiting') { results.push({ handle: h, status: now === 'approved' ? 'approved' : 'no_request' }); continue; }
@@ -257,11 +278,16 @@ export async function changePeople(db: D1Database, me: Me, address: string, raw:
 async function invite(db: D1Database, me: Me, room: Room, p: { id: string; handle: string; account_id: string }, now: string | null): Promise<string> {
   if (now === 'approved' || now === 'invited') return now;
   if (!(await hit(db, `connreq:${me.id}`, 30, 86400))) throw new HttpError(429, 'too_many_requests', 'too many invitations today', untilNext(86400));
+  await endExpired(db, me.id); // a connection that has run out no longer counts
   const rel = await relation(db, p.id, me.id);
   if (rel === 'blocked') return 'not_found'; // looks like nobody is there, as everywhere else
   await assertWall(db, me, [p.id]);
-  // They asked, or they already trust me: they are in. Everybody else is asked first.
-  if (now === 'waiting' || rel === 'allowed') { await admit(db, room, p.id); await tell(db, p.id, p.account_id, 'request_update', `@${me.handle} added you to ${room.address}.`, me.handle, path(room.address)); return 'approved'; }
+  // Somebody who said no to this invitation, or to knowing me, is left alone for a while.
+  const no = new Date(Date.now() - REJECT_DAYS * 86400_000).toISOString();
+  if (now !== 'waiting' && rel !== 'allowed' && (await db.prepare(`select 1 as x where exists (select 1 from topic_members where topic_id = ?1 and participant_id = ?2 and status = 'declined' and decided_at > ?4) or exists (select 1 from connection_requests where from_id = ?3 and to_id = ?2 and status = 'rejected' and decided_at > ?4)`).bind(room.topic_id, p.id, me.id, no).first())) return 'not_accepted';
+  // They asked, or they already trust me without limits: they are in. Everybody else is asked first.
+  const open = rel === 'allowed' && mayGroup(await db.prepare(`select * from contact_rules where owner_id = ?1 and contact_id = ?2`).bind(p.id, me.id).first());
+  if (now === 'waiting' || open) { await admit(db, room, p.id); await tell(db, p.id, p.account_id, 'request_update', `@${me.handle} added you to ${room.address}.`, me.handle, path(room.address)); return 'approved'; }
   await setStatus(db, room.topic_id, p.id, 'invited').run();
   if (await hit(db, `joinalert:${room.topic_id}:${p.id}`, 1, 86400)) await tell(db, p.id, p.account_id, 'contact_request', `@${me.handle} invites you to the topic ${room.address}. Accept or decline?`, me.handle, '/app#/topics');
   return 'invited';
@@ -320,12 +346,12 @@ export const countRoomRequests = async (db: D1Database, me: Me) => Number((await
 export async function roomDetail(db: D1Database, me: Me, address: string, everything = false) {
   const room = await roomFor(db, me, address), own = room.owner_id === me.id, thread_id = await ensureRoom(db, room);
   const rows = (await db.prepare(`select p.handle, p.display_name as name, k.status, k.note, k.created_at from topic_members k join participants p on p.id = k.participant_id and p.disabled = 0 where k.topic_id = ?1 ${own ? '' : `and k.status = 'approved'`} order by k.created_at limit 1000`).bind(room.topic_id).all<any>()).results;
-  const by = (s: string) => rows.filter((r) => r.status === s).map((r) => ({ handle: r.handle as string, name: r.name as string, ...(s === 'waiting' ? { note: r.note as string, suspicious: screenText([r.note]).suspicious || undefined } : {}), since: r.created_at as string }));
+  const by = (s: string) => rows.filter((r) => r.status === s).map((r) => ({ handle: r.handle as string, name: r.name as string, ...(s === 'waiting' ? { note: r.note as string, suspicious: screenText([r.note, r.name ?? '']).suspicious || undefined } : {}), since: r.created_at as string }));
   const base = { address: room.address, name: room.name, description: room.description, owner: room.owner, mine: own, thread_id };
   const shown = { guidelines: room.rules.guidelines, who_posts: room.rules.who_posts, share_history: room.rules.share_history, reject_kinds: room.rules.reject_kinds };
   if (!own) return { ...base, people: { approved: by('approved') }, rules: shown };
   const links = (await db.prepare(`select p.handle, t.slug, l.last_at from topic_links l join topics t on t.id = l.room_id join participants p on p.account_id = t.account_id and p.kind <> 'service' where l.topic_id = ?1 order by l.last_at desc limit 100`).bind(room.topic_id).all<any>()).results;
-  const handoffs = (await db.prepare(`select h.id, h.title, h.from_agent, h.to_agent, coalesce(c.name, h.to_chat_slug) as to_chat, h.created_at, h.loaded_at from handoffs h left join chats c on c.id = h.to_chat_id where h.topic_id = ?1 and h.account_id = ?2 and h.revoked_at is null and h.expires_at > ?3
+  const handoffs = !canHandOff(me) ? [] : (await db.prepare(`select h.id, h.title, h.from_agent, h.to_agent, coalesce(c.name, h.to_chat_slug) as to_chat, h.created_at, h.loaded_at from handoffs h left join chats c on c.id = h.to_chat_id where h.topic_id = ?1 and h.account_id = ?2 and h.revoked_at is null and h.expires_at > ?3
     and (?4 = 1 or (h.to_chat_id is null and h.to_chat_slug is null and h.taken_by is null)) order by h.created_at desc limit 20`).bind(room.topic_id, me.account_id, nowIso(), everything ? 1 : 0).all<any>()).results;
   return { ...base, id: room.topic_id, slug: room.slug, visibility: room.visibility, people: { approved: by('approved'), waiting: by('waiting'), invited: by('invited'), blocked: by('blocked') }, writes_to: links.map((l) => addressOf(l.handle, l.slug)), handoffs, rules: room.rules };
 }

@@ -8,8 +8,10 @@ import worker from '../src/index.js';
 import { connect } from 'node:tls';
 import { once } from 'node:events';
 import { Duplex } from 'node:stream';
+import { setHostCheck } from '../src/notify.js';
 import { setConnector } from '../src/smtp.js';
 import { openD1 } from './d1-sqlite.js';
+import { publicHostsOnly } from './host-check.js';
 
 // Email: Node opens the TLS connection that Cloudflare's sockets provide in the cloud.
 setConnector(async (host, port) => {
@@ -18,6 +20,8 @@ setConnector(async (host, port) => {
   await once(s, 'secureConnect');
   return { ...(Duplex.toWeb(s) as any), close: () => s.destroy() };
 });
+
+if (process.env.ALLOW_PRIVATE_WEBHOOKS !== 'true') setHostCheck(publicHostsOnly());
 
 const env: Record<string, any> = { ...process.env };
 env.SINGLE_PROCESS = 'true'; // one process serves everyone, so waiting inboxes can be woken from memory

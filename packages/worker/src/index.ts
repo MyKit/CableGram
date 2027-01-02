@@ -71,8 +71,10 @@ app.use('*', async (c, next) => {
   atTheEdge(c as AppCtx);
   // Request metrics are sampled (METRICS_SAMPLE; default 0.1 in production, else every request) to bound database writes at scale.
   if (!SKIP_LOG.test(c.req.path) && (c.res.status >= 500 || Math.random() < sampleRate(c.env))) {
+    // A path nobody made is counted under one name, or anybody could fill the statistics by trying addresses.
+    const named = !!c.req.routePath && !c.req.routePath.includes('*');
     const row = c.env.DB.prepare(`insert into request_log (at, method, route, status, ms, db_ms, db_q, account_id, country) values (?1,?2,?3,?4,?5,?6,?7,?8,?9)`)
-      .bind(nowIso(), c.req.method, routeKey(c.req.routePath && c.req.routePath !== '/*' && !c.req.routePath.includes('*') ? c.req.routePath : c.req.path), c.res.status, Date.now() - started, Math.round(timer.ms), timer.q, (c.get('accountId') as string | undefined) ?? null, c.req.header('cf-ipcountry') ?? null);
+      .bind(nowIso(), c.req.method, routeKey(!named && c.res.status >= 300 && c.res.status !== 304 ? '/other' : named ? c.req.routePath : c.req.path), c.res.status, Date.now() - started, Math.round(timer.ms), timer.q, (c.get('accountId') as string | undefined) ?? null, c.req.header('cf-ipcountry') ?? null);
     const p = row.run().then(() => (Math.random() < 0.005 ? c.env.DB.prepare(`delete from request_log where at < ?1`).bind(new Date(Date.now() - 30 * 86400_000).toISOString()).run() : null)).catch(() => {});
     const w = waitUntilOf(c);
     if (w) w(p); else await p;

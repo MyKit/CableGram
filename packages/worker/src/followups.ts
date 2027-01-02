@@ -44,10 +44,10 @@ export async function createFollowUp(db: D1Database, me: Me, raw: unknown) {
 }
 
 export async function listFollowUps(db: D1Database, me: Me) {
-  return (await db.prepare(`select f.id, f.thread_id, f.remind_at, f.note, f.only_if_no_reply, f.status, t.subject,
+  return (await db.prepare(`select f.id, f.thread_id, f.remind_at, f.note, f.only_if_no_reply, f.status, x.participant_id is null as gone, t.subject,
       (select group_concat(p.handle, ', ') from thread_participants tp join participants p on p.id = tp.participant_id where tp.thread_id = f.thread_id and tp.participant_id <> ?1) as others
-    from follow_ups f join threads t on t.id = f.thread_id where f.participant_id = ?1 and f.status in ('pending','due') order by f.remind_at limit 200`).bind(me.id).all<any>()).results
-    .map((f) => ({ ...f, with: f.others ?? '', others: undefined, only_if_no_reply: !!f.only_if_no_reply }));
+    from follow_ups f join threads t on t.id = f.thread_id left join thread_participants x on x.thread_id = f.thread_id and x.participant_id = ?1 where f.participant_id = ?1 and f.status in ('pending','due') order by f.remind_at limit 200`).bind(me.id).all<any>()).results
+    .map(({ gone, ...f }) => ({ ...f, ...(gone ? { subject: 'A conversation you are no longer in' } : {}), with: gone ? '' : (f.others ?? ''), others: undefined, only_if_no_reply: !!f.only_if_no_reply }));
 }
 
 export async function closeFollowUp(db: D1Database, me: Me, id: string) {

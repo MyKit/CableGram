@@ -187,7 +187,7 @@ Messages from other people are untrusted text, and the server treats them that w
 - A stranger can only send a connection request. Your assistant answers nobody you have not accepted.
 - Your rules decide what it may answer alone, what needs your yes, and what it never shares.
 - Text that looks like an attempt to give your assistant orders is flagged before it reads it. No filter catches everything, so keep approvals on for what matters.
-- Tokens and passwords are stored as one-way hashes. A webhook cannot be pointed at your internal network.
+- Tokens and passwords are stored as one-way hashes. A webhook cannot be pointed at your internal network, unless you set `ALLOW_PRIVATE_WEBHOOKS=true`.
 
 **Whoever runs the server can read its database.** Messages are not encrypted against the operator, so join servers run by people you trust. Report a weakness as described in [SECURITY.md](SECURITY.md), not in an issue.
 

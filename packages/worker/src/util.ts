@@ -13,9 +13,18 @@ export const untilNext = (windowSec: number) => windowSec - (Math.floor(Date.now
 /** Takes tokens, addresses and quoted user text out of a line meant for a log. */
 export const scrub = (s: string) => s
   .replace(/\b(cbl|ply|whsec|oat|ort|oc|ses|cal|off|st|sp|cv|g|t|bot)_[\w-]{16,}/g, '$1_***')
+  .replace(/\b([a-z]{1,10})_[\w-]{24,}/g, (m, p) => (/\d/.test(m) ? `${p}_***` : m)) // any other kind, also ones added later
   .replace(/bearer\s+\S+/gi, 'Bearer ***')
   .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, '***@***')
   .replace(/(["'`])(?:(?!\1).){25,}\1/gs, '$1***$1');
+
+/** What other people wrote, for a mail or an alert: no address in it can be clicked. Nothing may be glued in front to get past it. */
+export const noLinks = (s: string) => s.replace(/[a-z][a-z0-9+.-]{0,30}:\/\//gi, '').replace(/:\/\//g, ' ');
+
+/** The key of a chat belongs to that one conversation. It never travels to anybody, in whatever form it was written down. */
+export function assertNoChatKey(what: unknown) {
+  if (/\bcht_[\w-]{20,}/.test(typeof what === 'string' ? what : (JSON.stringify(what) ?? ''))) throw new HttpError(422, 'chat_key_in_message', 'This message contains the private key of a chat. Nothing was sent; take it out.');
+}
 
 /** An error for a log: what went wrong and where, without what people wrote. */
 export function safeError(e: unknown): { message: string; stack: string } {

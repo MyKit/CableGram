@@ -10,12 +10,14 @@ import { z } from 'zod';
 import { AckRequest, SetContact } from '@cablegram/protocol';
 import type { Vars } from './env.js';
 import { authAgent, bearer, clientIp, waitUntilOf, type AppCtx } from './auth.js';
-import { listenerEvents, pairListener } from './listeners.js';
+import { endListenersOf, listenerEvents, pairListener } from './listeners.js';
 import { ackMessage, getMessages, getThread, listContacts, listThreads, logActivity, logInbox, readInbox, removeContact, sendMessage, setContact, verifyThread } from './core.js';
 import { HttpError, randomToken, sha256Hex } from './util.js';
 import { publicTopicsFor } from './routing.js';
 import { scopeFor } from './devapi.js';
 import { chatByKey } from './chats.js';
+import { loadPolicy } from './policy.js';
+import { autonomyFor } from './topics.js';
 import { notifySent } from './notify.js';
 import { createHandoff, listHandoffs, loadHandoff } from './handoff.js';
 
@@ -51,13 +53,18 @@ agentApi.post('/v1/me/rotate-token', async (c) => {
   // An extra agent changes its own token only, never the main one.
   if (me.destination_id) await c.env.DB.prepare(`update destinations set token_hash = ?1 where id = ?2 and participant_id = ?3`).bind(await sha256Hex(token), me.destination_id, me.id).run();
   else await c.env.DB.prepare(`update participants set token_hash = ?1 where id = ?2`).bind(await sha256Hex(token), me.id).run();
+  if (me.account_id) await endListenersOf(c.env.DB, me.account_id, me.destination_id ?? 'token');
   await logActivity(c.env.DB, me.account_id, 'agent', 'token_rotated');
   return c.json({ token });
 });
 
 agentApi.post('/v1/messages', async (c) => {
   const me = c.get('me');
-  const r = await sendMessage(c.env.DB, me, await readJson(c), { waitUntil: waitUntilOf(c) });
+  const { master_approved, ...msg } = (await readJson(c) ?? {}) as Record<string, any>;
+  // The same promise as in an AI app: with "ask me before anything is sent" nothing leaves without a yes. An API key is a
+  // program its owner wrote for exactly this, so it is not asked.
+  if (!me.scopes && me.account_id && master_approved !== true && (await autonomyFor(c.env.DB, me, await loadPolicy(c.env.DB, me.account_id), { to: Array.isArray(msg.to) ? msg.to.map(String) : undefined, thread_id: typeof msg.thread_id === 'string' ? msg.thread_id : undefined, in_reply_to: msg.in_reply_to ? String(msg.in_reply_to) : undefined })) === 'ask_all') throw new HttpError(403, 'approval_required', 'The owner of this account wants to approve every message. Ask them, then send it again with master_approved set to true.');
+  const r = await sendMessage(c.env.DB, me, msg, { waitUntil: waitUntilOf(c) });
   if (!r.duplicate) await logActivity(c.env.DB, me.account_id, 'agent', 'message_sent', { thread_id: r.message.thread_id, intent: r.message.intent, seq: r.message.seq, via: 'http' });
   const told = r.duplicate ? Promise.resolve() : notifySent(c.env.DB, me, [r.message.thread_id]), later = waitUntilOf(c);
   if (later) later(told); else await told;

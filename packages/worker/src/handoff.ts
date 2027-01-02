@@ -23,28 +23,38 @@ const SECRET_PATTERNS: [RegExp, string][] = [
   [/\brzp_(live|test)_[A-Za-z0-9]{10,}\b/g, '[REDACTED PAYMENT KEY]'],
   // Generic "prefix_longrandom" tokens. Linear-time pattern; the mixed-case/digit test happens in the replacer.
   [/\b[a-z]{2,6}k?_[A-Za-z0-9_-]{40,200}/g, '__GENERIC__'],
-  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED JWT]'],
+  // Starts only where a token can start: at every "eyJ" inside a long run the search would begin again.
+  [/(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[REDACTED JWT]'],
+  [/\bnpm_[A-Za-z0-9]{30,}/g, '[REDACTED NPM TOKEN]'],
+  [/\bglpat-[A-Za-z0-9_-]{16,}/g, '[REDACTED GITLAB TOKEN]'],
+  [/\bSG\.[A-Za-z0-9_-]{16,100}\.[A-Za-z0-9_-]{16,100}/g, '[REDACTED SENDGRID KEY]'],
   [/\b(Bearer)\s+[A-Za-z0-9._~+/-]{20,}=*/g, '$1 [REDACTED]'],
-  [/\b((?:api[_-]?key|secret|token|password|passwd|pwd|client[_-]?secret|access[_-]?key)\s*[:=]\s*)(["']?)[^\s"']{6,}\2/gi, '$1[REDACTED]'],
-  [/\b(postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^\s:@/]+:[^\s@/]+@/gi, '$1://[REDACTED]@'],
+  [/(authorization\\{0,3}["']?\s{0,5}[:=]\s{0,5}\\{0,3}["']?basic\s{1,5})[A-Za-z0-9+/=_-]{6,}/gi, '$1[REDACTED]'],
+  // password=..., DB_PASSWORD="...", {"api_key": "..."}, also with the quotes escaped as in a session file.
+  [/((?:api[_-]?key|secret|token|password|passwd|pwd|(?:access|secret|private|signing|encryption)[_-]?key)\\{0,3}["']?\s{0,5}[:=]\s{0,5}\\{0,3})(?:"[^"\n]{6,500}"|'[^'\n]{6,500}'|["']?[^\s"']{6,})/gi, '$1[REDACTED]'],
+  [/\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|https?):\/\/[^\s:@/]{0,200}:[^\s@/]{1,200}@/gi, '$1://[REDACTED]@'],
 ];
 
-/** PEM private keys, found with indexOf (linear time even on hostile input). */
+/** PEM private keys, found with indexOf: each search goes on from where the last one ended, so hostile input takes no longer. */
 function scrubPem(text: string): { text: string; n: number } {
+  const finder = (what: string) => { let at = -2; return (from: number) => { if (at !== -1 && at < from) at = text.indexOf(what, from); return at; }; };
+  const begin = finder('-----BEGIN '), key = finder('PRIVATE KEY-----'), end = finder('-----END '), endKey = finder('PRIVATE KEY-----');
   let out = '', i = 0, n = 0;
   for (;;) {
-    const b = text.indexOf('-----BEGIN ', i);
+    const b = begin(i);
     if (b < 0) break;
-    const head = text.indexOf('PRIVATE KEY-----', b);
+    const head = key(b);
     if (head < 0) break;
     if (head - b > 40) { out += text.slice(i, b + 11); i = b + 11; continue; }
-    const e = text.indexOf('-----END ', head);
-    if (e < 0) break; // no END anywhere further: nothing more to redact
-    const tail = text.indexOf('PRIVATE KEY-----', e);
-    if (tail < 0) break;
-    if (tail - e > 40) { out += text.slice(i, e + 9); i = e + 9; continue; }
+    const e = end(head), tail = e < 0 ? -1 : endKey(e);
+    let to = tail + 16;
+    if (tail < 0 || tail - e > 40) {
+      // No proper end, so it was cut off: everything that looks like the inside of a key goes.
+      const inside = /(?:\s+|\\[nr]|(?:Proc-Type|DEK-Info):[^\n]{0,100}|[A-Za-z0-9+/=]{16,})*/y;
+      inside.lastIndex = head + 16; inside.exec(text); to = Math.max(inside.lastIndex, head + 16);
+    }
     out += text.slice(i, b) + '[REDACTED PRIVATE KEY]';
-    i = tail + 16;
+    i = to;
     n++;
   }
   return { text: out + text.slice(i), n };
@@ -106,18 +116,18 @@ export async function createHandoff(db: D1Database, me: Me, raw: unknown, ask = 
   }
   const topic = b.topic ? (await myRoom(db, me, b.topic)).topic_id : null;
   await reserve(db, me.account_id, 'handoffs'); // counted before it is stored, so many at once cannot pass the limit
-  const s = scrubSecrets(b.summary), d = scrubSecrets(b.body), t = scrubSecrets(b.transcript);
+  const s = scrubSecrets(b.summary), d = scrubSecrets(b.body), t = scrubSecrets(b.transcript), h = scrubSecrets(b.title), title = h.text, redactions = s.redactions + d.redactions + t.redactions + h.redactions;
   const id = uuid();
   const from = own?.app ?? me.destination_name ?? me.platform?.name ?? 'default', to = goal?.app ?? b.to_agent;
   const where = goal ? `the chat ${chatLabel(goal)}` : named ? `the chat "${named}"${app ? ` in ${app}` : ''}` : null;
   const size = s.text.length + d.text.length + t.text.length;
   const expires = new Date(Date.now() + b.expires_in_days * 86400_000).toISOString();
   await db.prepare(`insert into handoffs (id, account_id, participant_id, from_agent, to_agent, title, summary, body, transcript, redactions, size, created_at, expires_at, topic_id, to_chat_id, to_chat_slug, from_chat_id) values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)`)
-    .bind(id, me.account_id, me.id, from, to, b.title, s.text, d.text, t.text, s.redactions + d.redactions + t.redactions, size, nowIso(), expires, topic, goal?.id ?? null, goal?.slug ?? (named && nameSlug(named)), own?.id ?? null).run();
-  await logActivity(db, me.account_id, 'agent', 'handoff_created', { id, to, redactions: s.redactions + d.redactions + t.redactions });
-  await notifyAccount(db, me.account_id, 'handoff_ready', `Handoff ready from ${from}: "${b.title}". ${where ? `It is for ${where}; no other chat can open it.` : 'In your other AI app, ask it to load your latest handoff.'}`);
-  await emit(db, me.account_id, 'handoff.ready', { id, title: b.title, from_agent: from, to_agent: to, to_chat: goal?.name ?? named });
-  return { id, title: b.title, to_agent: to, ...(named ? { to_chat: goal?.name ?? named } : {}), redactions: s.redactions + d.redactions + t.redactions, size, expires_at: expires, how_to_continue: goal ? `In ${chatLabel(goal)}, say: "check my messages" or "load my handoff". Only that chat can open it.` : named ? `No chat is called "${named}" yet. Open a chat${app ? ` in ${app}` : ''}, use CableGram there and give it that name: the work then waits in it, and no other chat can open it.` : `In your other AI app (with this platform connected), say: "load my latest handoff". It will load "${b.title}".` };
+    .bind(id, me.account_id, me.id, from, to, title, s.text, d.text, t.text, redactions, size, nowIso(), expires, topic, goal?.id ?? null, goal?.slug ?? (named && nameSlug(named)), own?.id ?? null).run();
+  await logActivity(db, me.account_id, 'agent', 'handoff_created', { id, to, redactions });
+  await notifyAccount(db, me.account_id, 'handoff_ready', `Handoff ready from ${from}: "${title}". ${where ? `It is for ${where}; no other chat can open it.` : 'In your other AI app, ask it to load your latest handoff.'}`);
+  await emit(db, me.account_id, 'handoff.ready', { id, title, from_agent: from, to_agent: to, to_chat: goal?.name ?? named });
+  return { id, title, to_agent: to, ...(named ? { to_chat: goal?.name ?? named } : {}), redactions, size, expires_at: expires, how_to_continue: goal ? `In ${chatLabel(goal)}, say: "check my messages" or "load my handoff". Only that chat can open it.` : named ? `No chat is called "${named}" yet. Open a chat${app ? ` in ${app}` : ''}, use CableGram there and give it that name: the work then waits in it, and no other chat can open it.` : `In your other AI app (with this platform connected), say: "load my latest handoff". It will load "${title}".` };
 }
 
 /** What a chat may see: work for it, from it or opened by it, and what is open to every chat. */

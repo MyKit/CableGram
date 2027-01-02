@@ -59,7 +59,7 @@ adminOps.get('/api/admin/funnel', async (c) => {
 // ---- tracking --------------------------------------------------------------------------------------------------------------
 adminOps.get('/api/admin/audit', async (c) => {
   const before = z.coerce.number().int().min(1).catch(Number.MAX_SAFE_INTEGER).parse(c.req.query('before'));
-  const r = await rows(c.env.DB, `select x.id, x.at, x.detail, a.email from activity x join accounts a on a.id = x.account_id where x.action = 'admin_action' and x.id < ?1 order by x.id desc limit 100`, before);
+  const r = await rows(c.env.DB, `select x.id, x.at, x.detail, x.admin_email as email from admin_records x where x.id < ?1 order by x.id desc limit 100`, before);
   return c.json({ entries: r.map((e) => ({ ...e, detail: parseJson(e.detail, {}) })), next: r.length === 100 ? r[99].id : null });
 });
 adminOps.get('/api/admin/activity', async (c) => {

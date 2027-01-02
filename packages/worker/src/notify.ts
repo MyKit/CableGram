@@ -40,7 +40,7 @@ export const NotifySettings = z.object({
   kind: z.enum(['ntfy', 'slack', 'discord', 'webhook']).default('ntfy'),
   url: z.string().trim().max(500).default(''),
   /** Per-event switches; anything missing falls back to the catalog default. */
-  events: z.record(z.string(), z.boolean()).default({}),
+  events: z.record(z.string(), z.boolean()).default({}).transform((e) => Object.fromEntries(Object.entries(e).filter(([k]) => EVENT_CATALOG.some((x) => x.key === k)))),
 });
 export type NotifySettings = z.infer<typeof NotifySettings>;
 
@@ -56,9 +56,21 @@ export function validateWebhookUrl(raw: string): URL {
   }
   const h = u.hostname.toLowerCase().replace(/\.+$/, '');
   const rebinding = /(^|\.)(nip\.io|sslip\.io|xip\.io|localtest\.me|lvh\.me|traefik\.me|backname\.io|1u\.ms|localhost\.run)$/.test(h) || /(^|[.-])(\d{1,3}[.-]){3}\d{1,3}([.-]|$)/.test(h) || /^0x[0-9a-f]+$|^\d+$/.test(h) || h.endsWith('.arpa');
-  const bad = u.protocol !== 'https:' || u.username || u.password || (u.port && u.port !== '443') || !h.includes('.') || h === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.startsWith('[') || rebinding || /\.(local|internal|lan|home|localhost)$/.test(h);
+  const bad = u.protocol !== 'https:' || u.username || u.password || (u.port && u.port !== '443') || !h.includes('.') || h === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.startsWith('[') || rebinding || /\.(local|internal|lan|home|localhost|localdomain|svc|cluster|corp|intranet|private)$/.test(h);
   if (bad) throw new HttpError(422, 'invalid_url', 'use a public https:// address (no IP addresses, no custom ports, no credentials)');
   return u;
+}
+
+/**
+ * A server of one's own can reach the network it stands in, and a public name can point there. Such a server looks the name up
+ * first (node/server.ts). Cloudflare cannot reach private networks.
+ */
+let assertPublicHost: ((host: string) => Promise<void>) | null = null;
+export const setHostCheck = (f: typeof assertPublicHost) => { assertPublicHost = f; };
+/** For addresses that users typed. */
+export async function fetchPublic(url: string, init: RequestInit) {
+  if (assertPublicHost) await assertPublicHost(new URL(url).hostname);
+  return fetch(url, init);
 }
 
 export async function loadNotify(db: D1Database, accountId: string): Promise<NotifySettings> {
@@ -81,7 +93,7 @@ export async function sendPush(s: NotifySettings, title: string, text: string, u
         : s.kind === 'discord'
           ? json({ content: `**${title}**\n${text.replace(/[\\*_~|`>[\]()#]/g, '\\$&')}`.slice(0, 1900), allowed_mentions: { parse: [] } })
           : json({ event: 'cablegram.message', title, text });
-  const res = await fetch(u.toString(), { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(4000), ...init });
+  const res = await fetchPublic(u.toString(), { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(4000), ...init });
   return { ok: res.ok, status: res.status };
 }
 

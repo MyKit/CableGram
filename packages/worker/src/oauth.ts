@@ -19,7 +19,7 @@ import { loadBrand } from './settings.js';
 import { notifyAccount } from './notify.js';
 import { EXTRA, decidePermission, pendingPermission } from './permissions.js';
 import { loadDestinations } from './routing.js';
-import { HttpError, b64url, nowIso, parseJson, randomToken, safeEqual, sha256Hex, uuid, untilNext } from './util.js';
+import { HttpError, b64url, noLinks, nowIso, parseJson, randomToken, safeEqual, sha256Hex, uuid, untilNext } from './util.js';
 
 /** `agent` = everything the agent token can do. The others are the API-key scopes. */
 export const FULL_SCOPE = 'agent';
@@ -141,11 +141,13 @@ async function checkRequest(c: any, p: Params) {
 
 /**
  * AI apps people know, by the address their sign-in returns to. That address is the only thing about an app that cannot be
- * made up: anybody can register one under any name. Only these connect without a page in between.
+ * made up: anybody can register one under any name. Only these connect without a page in between. The whole address counts, not
+ * only the site: other people's pages and extensions live on the same sites and behind the same kinds of link. An address on
+ * the person's own computer proves nothing (RFC 8252, 8.6): any program there can use it, so those apps get the page with one button.
  */
 const KNOWN_APPS: [RegExp, string][] = [
-  [/^https:\/\/(www\.)?claude\.(ai|com)\//, 'Claude'], [/^https:\/\/(www\.)?(chatgpt|chat\.openai)\.com\//, 'ChatGPT'], [/^https:\/\/antigravity\.google\//, 'Google Antigravity'],
-  [/^https:\/\/vscode\.dev\/redirect/, 'VS Code'], [/^vscode(-insiders)?:\/\//, 'VS Code'], [/^cursor:\/\//, 'Cursor'], [/^windsurf:\/\//, 'Windsurf'], [/^http:\/\/(localhost|127\.0\.0\.1|\[::1\]):\d+\//, 'an app on your computer'],
+  [/^https:\/\/(www\.)?claude\.(ai|com)\/api\/mcp\/auth_callback$/, 'Claude'], [/^https:\/\/(www\.)?(chatgpt|chat\.openai)\.com\/(connector_platform_oauth_redirect|connector\/oauth\/[\w-]{1,100})$/, 'ChatGPT'], [/^https:\/\/antigravity\.google\/oauth-callback$/, 'Google Antigravity'],
+  [/^https:\/\/(insiders\.)?vscode\.dev\/redirect\/?$/, 'VS Code'], [/^cursor:\/\/anysphere\.cursor-(mcp|retrieval)\/oauth\/[\w/-]*callback$/, 'Cursor'],
 ];
 export const knownApp = (redirect: string) => KNOWN_APPS.find(([re]) => re.test(redirect))?.[1] ?? null;
 
@@ -201,7 +203,7 @@ async function connectApp(c: any, accountId: string, r: { client: { id: string; 
   const db = c.env.DB as D1Database, code = randomToken('oc_'), app = knownApp(p.redirect_uri!) ?? r.client.name;
   await db.prepare(`insert into oauth_codes (code_hash, client_id, account_id, redirect_uri, scopes, destination_id, code_challenge, expires_at) values (?1,?2,?3,?4,?5,?6,?7,?8)`).bind(await sha256Hex(code), r.client.id, accountId, p.redirect_uri, JSON.stringify(r.scopes), agent, p.code_challenge, later(CODE_TTL)).run();
   await logActivity(db, accountId, 'master', 'app_connected', { app: r.client.name, access: r.scopes.join(' ') });
-  const told = notifyAccount(db, accountId, 'app_connected', `${app[0]!.toUpperCase()}${app.slice(1)} was connected to your account. Not you? Disconnect it in Settings, Connect AI.`, { path: '/app#/settings/connect' }), background = waitUntilOf(c);
+  const told = notifyAccount(db, accountId, 'app_connected', `${noLinks(app[0]!.toUpperCase() + app.slice(1))} was connected to your account. Not you? Disconnect it in Settings, Connect AI.`, { path: '/app#/settings/connect' }), background = waitUntilOf(c);
   if (background) background(told); else await told;
   return c.redirect(backTo(p.redirect_uri!, issuerOf(c), { code, state: p.state }), 303);
 }
@@ -250,7 +252,7 @@ oauth.post('/oauth/permission/:token', async (c) => {
   const yes = f.decision === 'allow';
   await decidePermission(c.env.DB, q, yes);
   await logActivity(c.env.DB, s.accountId, 'master', yes ? 'app_permission_added' : 'app_permission_refused', { app: q.app, access: q.scopes.join(' ') });
-  if (yes) await notifyAccount(c.env.DB, s.accountId, 'app_connected', `${q.app} may now also ${said(q.scopes.map((x) => EXTRA[x]!.may))}. Not you? Take it back in Settings, Connect AI.`, { path: '/app#/settings/connect' });
+  if (yes) await notifyAccount(c.env.DB, s.accountId, 'app_connected', `${noLinks(q.app)} may now also ${said(q.scopes.map((x) => EXTRA[x]!.may))}. Not you? Take it back in Settings, Connect AI.`, { path: '/app#/settings/connect' });
   return htmlPage(c, brand, yes ? 'Allowed' : 'Not allowed', `<span class="consent-mark"></span><h1>${yes ? 'Allowed' : 'Nothing was changed'}</h1><p>${yes ? 'Go back to your chat and say “done”. You can close this page.' : 'The app still cannot do this. You can close this page.'}</p>`);
 });
 
@@ -324,8 +326,15 @@ export async function authOAuth(db: D1Database, tokenHash: string): Promise<Me |
 }
 
 // ---- the person's list of connected apps -----------------------------------------------------------------------------
+/** An app can call itself anything. Unless its address proves who it is, the list says where it sits. */
+function shownName(name: string, redirects: string[]) {
+  const sure = [...new Set(redirects.map((r) => knownApp(r)))];
+  if (sure.length === 1 && sure[0]) return sure[0];
+  const at = [...new Set(redirects.map((r) => { const u = new URL(r); return LOOPBACK.has(u.hostname) ? 'on your computer' : /^https?:$/.test(u.protocol) ? u.host : `${u.protocol}//`; }))];
+  return `${name} (${at.slice(0, 2).join(', ')})`;
+}
 export async function listConnections(db: D1Database, accountId: string) {
-  return (await db.prepare(`select g.id, c.name, g.scopes, g.created_at, g.last_used_at, d.name as agent from oauth_grants g join oauth_clients c on c.id = g.client_id left join destinations d on d.id = g.destination_id where g.account_id = ?1 and g.revoked_at is null order by g.created_at desc`).bind(accountId).all<any>()).results.map((g) => { const scopes = parseJson<string[]>(g.scopes, []); return { ...g, scopes, extra: scopes.filter((s) => EXTRA[s]).map((s) => ({ scope: s, may: EXTRA[s]!.may })) }; });
+  return (await db.prepare(`select g.id, c.name, c.redirect_uris, g.scopes, g.created_at, g.last_used_at, d.name as agent from oauth_grants g join oauth_clients c on c.id = g.client_id left join destinations d on d.id = g.destination_id where g.account_id = ?1 and g.revoked_at is null order by g.created_at desc`).bind(accountId).all<any>()).results.map(({ redirect_uris, ...g }) => { const scopes = parseJson<string[]>(g.scopes, []); return { ...g, name: shownName(g.name, parseJson<string[]>(redirect_uris, [])), scopes, extra: scopes.filter((s) => EXTRA[s]).map((s) => ({ scope: s, may: EXTRA[s]!.may })) }; });
 }
 export async function disconnect(db: D1Database, accountId: string, id: string) {
   if (!(await db.prepare(`select 1 as x from oauth_grants where id = ?1 and account_id = ?2 and revoked_at is null`).bind(id, accountId).first())) throw new HttpError(404, 'not_found', 'no such connection');

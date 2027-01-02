@@ -1,10 +1,10 @@
 /**
  * Consent records for India's Digital Personal Data Protection Act, 2023 (and GDPR-style rights).
- * Every grant or withdrawal is appended (never overwritten), with the notice version and a hashed IP, so the operator
+ * Every grant or withdrawal is appended (never overwritten), with the notice version and a keyed hash of the IP (gone when the account is erased), so the operator
  * can show when and to what a person consented. Withdrawal of the core consent means the account is erased.
  */
 import type { AppCtx } from './auth.js';
-import { nowIso, sha256Hex } from './util.js';
+import { hmacHex, nowIso, sha256Hex } from './util.js';
 
 export const NOTICE_VERSION = '2027-01-02';
 export const PURPOSES = [
@@ -16,7 +16,7 @@ export const PURPOSES = [
 export async function recordConsent(c: AppCtx, accountId: string, purpose: string, granted: boolean, version?: string) {
   const ip = c.req.header('cf-connecting-ip') ?? '';
   await c.env.DB.prepare(`insert into consents (account_id, purpose, version, granted, at, ip_hash, user_agent) values (?1,?2,?3,?4,?5,?6,?7)`)
-    .bind(accountId, purpose, version ?? NOTICE_VERSION, granted ? 1 : 0, nowIso(), ip ? (await sha256Hex('ip:' + ip)).slice(0, 32) : null, (c.req.header('user-agent') ?? '').slice(0, 200)).run();
+    .bind(accountId, purpose, version ?? NOTICE_VERSION, granted ? 1 : 0, nowIso(), ip ? (c.env.SETTINGS_KEY ? await hmacHex(c.env.SETTINGS_KEY, 'consent-ip:' + ip) : await sha256Hex('ip:' + ip)).slice(0, 32) : null, (c.req.header('user-agent') ?? '').slice(0, 200)).run();
 }
 
 /** Current state per purpose (latest record wins) plus the full history. */

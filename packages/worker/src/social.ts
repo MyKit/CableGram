@@ -18,6 +18,7 @@ import { safeBaseUrl } from './env.js';
 import { clientIp, sessionCookie, type AppCtx } from './auth.js';
 import { hit } from './db.js';
 import { logActivity } from './core.js';
+import { notifyAccount } from './notify.js';
 import { guardianHolds } from './guardian.js';
 import { HttpError, b64url, nowIso, parseJson, randomToken, safeEqual, sha256Hex, untilNext } from './util.js';
 
@@ -32,14 +33,19 @@ export const callbackUrl = (base: string, p: Provider) => `${base}/auth/${p}/cal
 const provider = (env: Partial<Env>, raw: string): Provider => { const p = socialProviders(env).find((x) => x === raw); if (!p) throw new HttpError(404, 'not_found', 'this sign-in method is not available'); return p; };
 
 interface Identity { subject: string; email: string; name: string }
-interface Flow { p: Provider; state: string; verifier: string; link?: string; next?: string; plan?: string; ref?: string }
+interface Flow { p: Provider; state: string; verifier: string; /** Only a hint for where to go back to. What counts is the note in the database. */ link?: boolean; next?: string; plan?: string; ref?: string }
 
 const s256 = async (v: string) => b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v))));
 /** The flow lives in a short-lived cookie of this browser, so an answer started elsewhere is refused. */
 const flowCookie = (c: AppCtx) => { const { secure } = sessionCookie(c); return { name: secure ? '__Host-app_social' : 'app_social', secure }; };
 
-async function begin(c: AppCtx, p: Provider, extra: Pick<Flow, 'link' | 'next' | 'plan' | 'ref'>): Promise<string> {
-  const flow: Flow = { p, state: randomToken('st_'), verifier: randomToken('cv_'), ...extra };
+/** Not the shape of a token hash, so it can never be used to finish a sign-up. */
+const linkNote = async (state: string) => `link:${await sha256Hex(state)}`;
+
+async function begin(c: AppCtx, p: Provider, extra: Pick<Flow, 'next' | 'plan' | 'ref'>, linkTo?: string): Promise<string> {
+  const flow: Flow = { p, state: randomToken('st_'), verifier: randomToken('cv_'), ...extra, ...(linkTo ? { link: true } : {}) };
+  // Written down here and not in the cookie: whoever holds the browser can change a cookie, and would need no password then.
+  if (linkTo) await c.env.DB.prepare(`insert into social_pending (token_hash, provider, subject, email, name, expires_at) values (?1,?2,?3,'','',?4)`).bind(await linkNote(flow.state), p, linkTo, new Date(Date.now() + 600_000).toISOString()).run();
   const { name, secure } = flowCookie(c);
   setCookie(c, name, b64url(new TextEncoder().encode(JSON.stringify(flow))), { httpOnly: true, secure, sameSite: 'Lax', path: '/', maxAge: 600 });
   const q = new URLSearchParams({ client_id: keys(c.env, p).id!, redirect_uri: callbackUrl(safeBaseUrl(c), p), response_type: 'code', state: flow.state, code_challenge: await s256(flow.verifier), code_challenge_method: 'S256', scope: p === 'google' ? 'openid email profile' : 'read:user user:email', ...(p === 'google' ? { prompt: 'select_account' } : {}) });
@@ -118,10 +124,12 @@ export function socialRoutes(deps: SocialDeps) {
 
       if (flow.link) {
         // Started from Settings: only for the person who is still signed in to that same account.
-        if ((await deps.currentAccount(ctx)) !== flow.link) return back('expired');
-        if (known) return known.account_id === flow.link ? c.redirect('/app#/settings/profile') : back('already_connected');
-        await connect(db, p, id, flow.link);
-        await logActivity(db, flow.link, 'master', 'social_connected', { provider: p });
+        const owner = await deps.currentAccount(ctx);
+        if (!owner || !(await db.prepare(`delete from social_pending where token_hash = ?1 and provider = ?2 and subject = ?3 and expires_at > ?4`).bind(await linkNote(flow.state), p, owner, nowIso()).run()).meta.changes) return back('expired');
+        if (known) return known.account_id === owner ? c.redirect('/app#/settings/profile') : back('already_connected');
+        await connect(db, p, id, owner);
+        await logActivity(db, owner, 'master', 'social_connected', { provider: p });
+        await notifyAccount(db, owner, 'app_connected', `Signing in with ${LABEL[p]} (${id.email}) was added to your account. Not you? Remove it in Settings, Profile, and change your password.`, { path: '/app#/settings/profile' });
         return c.redirect('/app#/settings/profile?social=connected');
       }
 
@@ -196,7 +204,7 @@ export function socialRoutes(deps: SocialDeps) {
     return c.json({ available: socialProviders(c.env), connected: rows, has_password: await hasPassword(c.env.DB, c.get('accountId')) });
   });
   // A new way in needs the password: with only a borrowed session it would outlive a password reset.
-  app.post('/api/social/:provider/connect', async (c) => { await limit(c as AppCtx, 'socialc', 20); await deps.proveOwner(c as AppCtx, z.object({ password: z.string().max(200).default('') }).parse(await c.req.json().catch(() => ({}))).password); return c.json({ url: await begin(c as AppCtx, provider(c.env, c.req.param('provider')), { link: c.get('accountId') }) }); });
+  app.post('/api/social/:provider/connect', async (c) => { await limit(c as AppCtx, 'socialc', 20); await deps.proveOwner(c as AppCtx, z.object({ password: z.string().max(200).default('') }).parse(await c.req.json().catch(() => ({}))).password); return c.json({ url: await begin(c as AppCtx, provider(c.env, c.req.param('provider')), {}, c.get('accountId')) }); });
   app.delete('/api/social/:provider', async (c) => {
     const db = c.env.DB, accountId = c.get('accountId');
     const n = (await db.prepare(`select count(*) as n from social_identities where account_id = ?1`).bind(accountId).first<{ n: number }>())?.n ?? 0;

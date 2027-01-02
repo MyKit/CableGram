@@ -5,9 +5,9 @@ import { clientIp, sessionCookie, type AppCtx } from './auth.js';
 import { hit } from './db.js';
 import { waitUntilOf } from './auth.js';
 import { CODE_MINUTES, issueCode, useCode } from './codes.js';
-import { canSendEmail, sendTemplate } from './email.js';
+import { canSendEmail, sendEmail, sendTemplate } from './email.js';
 import { loadBrand, loadSecurity } from './settings.js';
-import { HttpError, hashPassword, nowIso, randomToken, sha256Hex, safeError } from './util.js';
+import { HttpError, hashPassword, network, nowIso, randomToken, sha256Hex, safeError } from './util.js';
 
 const base = (c: AppCtx) => safeBaseUrl(c);
 
@@ -27,13 +27,20 @@ async function consume(db: D1Database, token: string, purpose: string) {
 
 /**
  * Everything that lets anybody into an account, except the password. For a reset, for a new password, and when the owner of a
- * mailbox takes over an account somebody else created with it. `keep`: the session that asked for it.
+ * mailbox takes over an account somebody else created with it. `keep`: the session that asked for it. Also everything that
+ * carries messages out by itself: an address somebody else typed there would go on listening. Nothing of it is deleted, so
+ * the owner can look at it and switch it on again.
+ * `social`: every Google or GitHub sign-in goes. Otherwise the one with the address of the account stays: it is the owner's.
  */
 export async function cutOff(db: D1Database, accountId: string, o: { keep?: string; social?: boolean } = {}) {
   const ts = nowIso(), agents = (await db.prepare(`select d.id from destinations d join participants p on p.id = d.participant_id where p.account_id = ?1`).bind(accountId).all<{ id: string }>()).results;
   // A token that matches nothing: the app has to be connected again.
   const dead = () => 'off:' + randomToken('');
+  const off = [`exists (select 1 from webhook_endpoints where account_id = ?1 and active = 1)`, `exists (select 1 from notify_settings where account_id = ?1 and json_extract(json, '$.enabled') = 1)`];
   return [
+    db.prepare(`insert into activity (account_id, at, actor, action, detail) select ?1,?2,'system','outgoing_switched_off','{}' where ${off.join(' or ')}`).bind(accountId, ts),
+    db.prepare(`update webhook_endpoints set active = 0, updated_at = ?2 where account_id = ?1 and active = 1`).bind(accountId, ts),
+    db.prepare(`update notify_settings set json = json_set(json, '$.enabled', json('false')) where account_id = ?1`).bind(accountId),
     db.prepare(`delete from sessions where account_id = ?1 and id_hash <> ?2`).bind(accountId, o.keep ?? ''),
     db.prepare(`delete from push_subscriptions where account_id = ?1`).bind(accountId),
     db.prepare(`delete from listeners where account_id = ?1`).bind(accountId),
@@ -45,7 +52,7 @@ export async function cutOff(db: D1Database, accountId: string, o: { keep?: stri
     ...agents.map((d) => db.prepare(`update destinations set token_hash = ?2 where id = ?1`).bind(d.id, dead())),
     db.prepare(`update email_tokens set used_at = ?2 where account_id = ?1 and purpose = 'reset' and used_at is null`).bind(accountId, ts),
     db.prepare(`delete from email_codes where account_id = ?1`).bind(accountId),
-    ...(o.social ? [db.prepare(`delete from social_identities where account_id = ?1`).bind(accountId)] : []),
+    db.prepare(`delete from social_identities where account_id = ?1${o.social ? '' : ' and lower(email) <> (select lower(email) from accounts where id = ?1)'}`).bind(accountId),
   ];
 }
 /** The password typed at sign-up may be a stranger's. Without a new one the account has none, and codes by email open it. */
@@ -138,8 +145,10 @@ export async function sendLoginCode(c: AppCtx, email: string) {
   const db = c.env.DB, a = await db.prepare(`select id from accounts where email = ?1`).bind(email).first<{ id: string }>();
   if (!a) return;
   if (!(await isEmailVerified(db, a.id))) return resendVerification(c, email);
-  if (!(await hit(db, `logincode:${a.id}`, 6, 3600))) return;
-  const code = await issueCode(db, a.id, 'login');
+  // Each network has its own share and its own code, so a stranger who keeps asking does not keep the owner out.
+  const from = network(clientIp(c));
+  if (!(await hit(db, `logincode:${a.id}:${from}`, 6, 3600)) || !(await hit(db, `logincode:${a.id}`, 20, 3600))) return;
+  const code = await issueCode(db, a.id, 'login', from);
   await sendTemplate(c.env, 'login_code', email, { accountId: a.id, vars: { code }, extra: { code, codeNote: `Works once, for ${CODE_MINUTES} minutes`, preview: `Enter it within ${CODE_MINUTES} minutes to sign in.`, facts: [['Account', email], ...asked(c)] } });
 }
 
@@ -171,6 +180,12 @@ export const markVerified = (db: D1Database, accountId: string) =>
 
 export async function isEmailVerified(db: D1Database, accountId: string) {
   return !!(await db.prepare(`select email_verified_at from account_meta where account_id = ?1`).bind(accountId).first<{ email_verified_at: string | null }>())?.email_verified_at;
+}
+
+/** Somebody tried to sign up by form with the address of an administrator. The form answers as always; the owner learns how it works. */
+export async function adminSignup(c: AppCtx, email: string) {
+  if (!(await hit(c.env.DB, `adminsignup:${email}`, 2, 86400))) return;
+  await sendEmail(c.env, { to: email, kind: 'admin_signup', subject: 'Create your administrator account', title: 'One more step', intro: ['Someone just tried to create an account with this address. It belongs to an administrator of this server, so a form is not enough proof.', 'If it was you, choose Continue with Google or Continue with GitHub on the sign-up page.'], action: { label: 'Open the sign-up page', url: `${base(c)}/app#/signup` }, outro: ['Was it not you? You can ignore this email.'] });
 }
 
 /** Somebody tried to sign up with an address that has an account. Only its owner is told. */

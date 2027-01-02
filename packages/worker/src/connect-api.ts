@@ -57,7 +57,7 @@ connectApi.put('/api/chats', async (c) => { const { ask_in_new_chats } = z.objec
 connectApi.put('/api/chats/:id', async (c) => { const { checks } = z.object({ checks: z.enum(['on', 'paused', 'stopped']) }).parse(await body(c)); const r = await setChecks(c.env.DB, c.get('accountId'), c.req.param('id'), checks); await did(c, 'chat_checks_changed', { checks }); return c.json(r); });
 connectApi.delete('/api/chats/:id', async (c) => { await removeChat(c.env.DB, c.get('accountId'), c.req.param('id')); await did(c, 'chat_removed'); return c.json({ ok: true }); });
 connectApi.get('/api/listeners', async (c) => c.json({ listeners: await listListeners(c.env.DB, c.get('accountId')), apps: Object.entries(LISTENER_APPS).map(([id, name]) => ({ id, name, what: WHAT[id as keyof typeof WHAT] })) }));
-connectApi.post('/api/listeners', async (c) => { const r = await createListener(c.env.DB, c.get('me'), await body(c), (c.env.PUBLIC_URL ?? new URL(c.req.url).origin).replace(/\/$/, '')); await did(c, 'wake_up_created', { app: r.app, topic: r.topic }); return c.json(r, 201); });
+connectApi.post('/api/listeners', async (c) => { const r = await createListener(c.env.DB, c.get('me'), await body(c), (c.env.PUBLIC_URL ?? new URL(c.req.url).origin).replace(/\/$/, ''), true); await did(c, 'wake_up_created', { app: r.app, topic: r.topic }); return c.json(r, 201); });
 connectApi.delete('/api/listeners/:id', async (c) => { await removeListener(c.env.DB, c.get('accountId'), c.req.param('id')); await did(c, 'wake_up_removed'); return c.json({ ok: true }); });
 
 connectApi.get('/api/push', async (c) => c.json({ key: (await vapid(c.env.DB, c.env)).pub, devices: await listDevices(c.env.DB, c.get('accountId')) }));

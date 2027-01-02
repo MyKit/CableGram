@@ -35,11 +35,17 @@ async function refreshSite(c: any) {
   c.executionCtx.waitUntil(new Promise((r) => setTimeout(r, 4000)).then(purge));
 }
 
+/** Every change by an administrator. The record has the address and not only the account, so it outlives the account. */
+async function recordAdmin(c: any) {
+  const detail = { method: c.req.method, path: c.req.path };
+  await c.env.DB.prepare(`insert into admin_records (at, admin_email, action, detail) values (?1,?2,'admin_action',?3)`).bind(nowIso(), String(c.get('email') ?? ''), JSON.stringify(detail)).run();
+  await logActivity(c.env.DB, c.get('accountId'), 'master', 'admin_action', detail);
+}
 adminConsole.use('/api/admin/*', async (c, next) => {
   if (c.get('role') !== 'superadmin') throw new HttpError(403, 'forbidden', 'super admin only');
   await next();
   if (!['GET', 'HEAD'].includes(c.req.method) && c.res.status < 400) {
-    await logActivity(c.env.DB, c.get('accountId'), 'master', 'admin_action', { method: c.req.method, path: c.req.path });
+    await recordAdmin(c);
     await refreshSite(c); // prices, brand and legal details show on public pages
   }
 });
@@ -169,7 +175,7 @@ adminConsole.get('/api/admin/customers/:id', async (c) => {
 adminConsole.put('/api/admin/customers/:id/disabled', async (c) => {
   const { disabled } = z.object({ disabled: z.boolean() }).parse(await body(c));
   if (c.req.param('id') === c.get('accountId')) throw new HttpError(422, 'self', 'you cannot disable yourself');
-  if (!disabled && (await guardianHolds(c.env.DB, c.req.param('id')))) { await c.env.DB.prepare(`delete from suspensions where account_id = ?1`).bind(c.req.param('id')).run(); throw new HttpError(409, 'guardian_consent_required', 'this account needs a guardian\'s permission first (Reviews > Guardians)'); }
+  if (!disabled && (await guardianHolds(c.env.DB, c.req.param('id')))) { await c.env.DB.prepare(`delete from suspensions where account_id = ?1`).bind(c.req.param('id')).run(); await recordAdmin(c); throw new HttpError(409, 'guardian_consent_required', 'this account needs a guardian\'s permission first (Reviews > Guardians)'); }
   await c.env.DB.batch([c.env.DB.prepare(`update participants set disabled = ?2 where account_id = ?1`).bind(c.req.param('id'), disabled ? 1 : 0), ...(disabled
     ? [c.env.DB.prepare(`delete from sessions where account_id = ?1`).bind(c.req.param('id')), c.env.DB.prepare(`insert or ignore into suspensions (account_id, at, by_email) values (?1,?2,?3)`).bind(c.req.param('id'), nowIso(), c.get('email'))]
     : [c.env.DB.prepare(`delete from suspensions where account_id = ?1`).bind(c.req.param('id'))])]);

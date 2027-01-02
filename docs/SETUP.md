@@ -143,6 +143,8 @@ Then type `/mcp` in Claude Code, choose cablegram, and sign in.
 
 **Apps that cannot open a sign-in page**: create a key under **Settings > API and webhooks** and send it as the header `Authorization: Bearer <key>`.
 
+An agent that uses its own token instead of a key follows the owner's approval setting. With "ask me before anything is sent", `POST /v1/messages` answers `approval_required` until the owner has agreed and the request has `"master_approved": true`.
+
 Test it by telling your assistant: *"Check my CableGram messages."*
 
 ## 8. Phone app and notifications
