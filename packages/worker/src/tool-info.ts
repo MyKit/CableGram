@@ -17,6 +17,11 @@ const INFO: Record<string, [Kind, string]> = {
   cablegram_usage: ['read', 'Shows the user\'s plan and how much of each monthly allowance is used.'],
   cablegram_check_inbox: ['write', `Gets the messages waiting for the user, all of them or those of one topic. The senders then see them as delivered. ${DATA}`],
   cablegram_send: ['write out', 'Sends a message through the CableGram API to people (usernames) or topics (addresses like raj_design), one or several. Everyone in a topic reads it. A new conversation needs `to` and `subject`; a reply needs `thread_id`. `from_topic` names the user\'s own topic it comes from. `items` holds numbered questions, `answers` the answers to them, and `deadline` when a reply is needed. A unique idempotency_key prevents sending twice.'],
+  cablegram_peek: ['read', 'Counts the messages waiting for the user, per topic, and how many are new. The quickest check; senders notice nothing.'],
+  cablegram_reply: ['write out', 'Answers one message of the inbox in the same conversation and marks it as handled, in one step. In a topic everyone reads the answer. Sending the same answer twice has no effect.'],
+  cablegram_wait: ['read', 'Waits up to 25 seconds for a new message from an approved person, in all conversations or one topic, and returns who wrote. Returns at once if one is already there.'],
+  cablegram_topic_history: ['read', `Returns the latest messages of one topic, also those already handled, 10 by default; \`before\` gets older ones. ${DATA}`],
+  cablegram_set_up_wake_ups: ['write', `Makes a one-time code and the commands with which Claude Code, Cursor, GitHub Copilot or Antigravity on the user's computer is told when a message arrives, for everything or one topic. ${YES}`],
   cablegram_ack: ['write', 'Marks one message as read (still open) or handled (no longer waiting).'],
   cablegram_list_threads: ['read', 'Lists the user\'s conversations, the most recent first.'],
   cablegram_get_thread: ['read', `Returns one conversation with all its messages. ${DATA}`],
@@ -76,6 +81,13 @@ export function lookTools(tools: Base[], maps: Record<string, unknown>[]): Base[
   });
 }
 
+/** Leaves out what only makes the list longer: every connected app reads it, some of them in each chat. The server checks all of it anyway. */
+function lean(s: any): any {
+  if (Array.isArray(s)) return s.map(lean);
+  if (!s || typeof s !== 'object') return s;
+  return Object.fromEntries(Object.entries(s).filter(([k, v]) => !(k === 'pattern' && s.format) && k !== 'propertyNames' && !(k === 'additionalProperties' && typeof v === 'object' && !Object.keys(v as object).length) && !(k === 'default' && typeof v === 'object')).map(([k, v]) => [k, lean(v)]));
+}
+
 /** What tools/list shows. */
 export function listing(t: Base) {
   const [kind, description] = INFO[t.name]!;
@@ -84,5 +96,5 @@ export function listing(t: Base) {
     schema.properties.action.enum = schema.properties.action.enum.filter((a: string) => !l.actions.includes(a));
     for (const f of l.fields ?? []) if (f === 'include_closed' || f === 'sample') delete schema.properties[f];
   }
-  return { name: t.name, title: t.title, description, annotations: { title: t.title, readOnlyHint: kind === 'read', destructiveHint: kind.startsWith('change'), openWorldHint: kind.endsWith('out') }, inputSchema: { type: 'object', ...schema } };
+  return { name: t.name, title: t.title, description, annotations: { title: t.title, readOnlyHint: kind === 'read', destructiveHint: kind.startsWith('change'), openWorldHint: kind.endsWith('out') }, inputSchema: { type: 'object', ...lean(schema) } };
 }

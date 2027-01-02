@@ -59,10 +59,11 @@ async function authAgentCore(c: AppCtx, token: string | null): Promise<Me> {
     await limitToken(c.env, th);
     const r = await c.env.DB.prepare(`select id, handle, display_name, kind, account_id from participants where token_hash = ?1 and disabled = 0`).bind(th).first<Me>();
     if (r) return { ...r, destination_id: null, destination_name: null };
-    const d = await c.env.DB.prepare(`select p.id, p.handle, p.display_name, p.kind, p.account_id, d.id as destination_id, d.name as destination_name from destinations d join participants p on p.id = d.participant_id where d.token_hash = ?1 and p.disabled = 0`).bind(th).first<Me>();
+    const d = await c.env.DB.prepare(`select p.id, p.handle, p.display_name, p.kind, p.account_id, d.id as destination_id, d.name as destination_name, d.last_seen from destinations d join participants p on p.id = d.participant_id where d.token_hash = ?1 and p.disabled = 0`).bind(th).first<Me>();
     if (d) {
-      await c.env.DB.prepare(`update destinations set last_seen = ?2 where id = ?1`).bind(d.destination_id, new Date().toISOString()).run();
-      return d;
+      const { last_seen, ...agent } = d as Me & { last_seen: string | null };
+      if (!last_seen || last_seen < new Date(Date.now() - 300_000).toISOString()) await c.env.DB.prepare(`update destinations set last_seen = ?2 where id = ?1`).bind(d.destination_id, new Date().toISOString()).run(); // every 5 minutes is enough
+      return agent;
     }
     // OAuth tokens are issued for the MCP endpoint and are refused everywhere else.
     if (token.startsWith('oat_') && c.req.path === '/mcp') {

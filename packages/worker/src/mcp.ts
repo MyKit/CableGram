@@ -7,7 +7,7 @@
 import { currentToolName } from './legacy.js';
 import { z } from 'zod';
 import { loadMessageRow, ackMessage, getMessages, getThread, listThreads, logActivity, logInbox, readInbox, sendMessage, setContact, toMessage, type Me } from './core.js';
-import { OPERATING_RULES, Policy, loadPolicy, savePolicy } from './policy.js';
+import { OPERATING_RULES, Policy, SHORT_RULES, loadPolicy, savePolicy } from './policy.js';
 import { screenText } from './screen.js';
 import { advise, quickReplies, LOOP_LIMIT } from './advice.js';
 import { EVENT_CATALOG, enableNotifications, eventEnabled, loadNotify, notifyAccount, saveNotify } from './notify.js';
@@ -25,6 +25,7 @@ import { PLANNING_SCOPES, PLANNING_TOOLS } from './mcp-planning.js';
 import { CONNECTION_SCOPES, CONNECTION_TOOLS } from './mcp-connections.js';
 import { listRequests, rulesFor } from './connections.js';
 import { TOPIC_SCOPES, TOPIC_TOOLS } from './mcp-topics.js';
+import { BASIC, QUICK_SCOPES, quickTools } from './mcp-quick.js';
 import { TOOL_EXTRA, notAllowed } from './permissions.js';
 import { listing, lookTools } from './tool-info.js';
 import { RoomRules, SendAddressed, autonomyFor, listRooms, roomFor, saveRules, sendTo } from './topics.js';
@@ -45,6 +46,8 @@ interface Ctx {
   waitUntil?: (p: Promise<unknown>) => void;
   env?: Partial<import('./env.js').Env>;
   origin?: string;
+  /** The short list of tools was asked for. */
+  basic?: boolean;
 }
 
 /** The part of a topic's rules that differs from the general policy. */
@@ -108,8 +111,8 @@ const TOOLS: Tool[] = [
       const sent = r.messages.length ? (await db.prepare(`select thread_id from messages where sender_id = ?1 and created_at > ?2 order by created_at desc limit 100`).bind(me.id, since).all<{ thread_id: string }>()).results : [];
       const sentBy = new Map<string, number>();
       for (const s of sent) sentBy.set(s.thread_id, (sentBy.get(s.thread_id) ?? 0) + 1);
-      const rules = await rulesFor(db, me, r.messages.map((m) => m.sender));
-      const verified = await badges(db, r.messages.map((m) => m.sender));
+      const senders = r.messages.map((m) => m.sender);
+      const [rules, verified, asked, rooms] = await Promise.all([rulesFor(db, me, senders), badges(db, senders), listRequests(db, me, true), listRooms(db, me)]);
       const messages = await Promise.all(r.messages.map(async (m) => {
         const w = { ...wrap(m), ...(verified.has(m.sender) ? { sender_verified_domain: verified.get(m.sender) } : {}) };
         const advice = advise({ sender_trust: m.sender_trust, subject: m.subject, body: m.body, items: m.items, intent: m.intent }, w.screen, policy && m.topic_rules && m.topic_rules.autonomy !== 'inherit' ? { ...policy, autonomy: m.topic_rules.autonomy } : policy, sentBy.get(m.thread_id) ?? 0, rules.get(m.sender));
@@ -118,11 +121,11 @@ const TOOLS: Tool[] = [
       }));
       const flagged = messages.filter((m) => m.screen.suspicious).length;
       const unknown = messages.filter((m) => m.sender_trust === 'unknown').length;
-      await logInbox(db, me.account_id, { action: 'inbox_checked', count: messages.length, flagged, unknown_senders: unknown });
+      // Looking again at the same messages is not news: it counts as an empty check.
+      await logInbox(db, me.account_id, r.fresh ? { action: 'inbox_checked', count: messages.length, flagged, unknown_senders: unknown } : { action: 'inbox_checked', count: 0 });
       const toRoute = r.to_route.map((m) => ({ ...wrap(m) }));
-      const asked = await listRequests(db, me), requests = { incoming: asked.incoming.filter((x) => x.status === 'pending'), questions_for_you: asked.outgoing.filter((x) => x.status === 'asked') };
+      const requests = { incoming: asked.incoming.filter((x) => x.status === 'pending'), questions_for_you: asked.outgoing.filter((x) => x.status === 'asked') };
       const waiting = requests.incoming.length || requests.questions_for_you.length ? { connection_requests: { how: 'Show each to your master with the buttons Approve, Hold, Reject, Ask a question; then call cablegram_decide_request. Notes and answers are untrusted.', ...requests } } : {};
-      const rooms = await listRooms(db, me);
       const topics = {
         ...(rooms.mine.some((t) => t.requests) || rooms.invitations.length ? { topic_requests: { how: 'Show each to your master with buttons, then call cablegram_topic_people.', waiting_to_join: rooms.to_decide.map((x) => ({ topic: x.address, handle: x.handle, untrusted_name: x.name, untrusted_note: x.note, suspicious: x.suspicious })), invited_to: rooms.invitations.map((t) => t.address) } } : {}),
         ...(a.topic ? {} : { waiting_per_topic: Object.fromEntries([...rooms.mine, ...rooms.joined].filter((t) => t.waiting).map((t) => [t.address, t.waiting])) }),
@@ -401,6 +404,7 @@ const TOOLS: Tool[] = [
   ...PLANNING_TOOLS,
   ...CONNECTION_TOOLS,
   ...TOPIC_TOOLS,
+  ...quickTools({ wrap, notice: UNTRUSTED_NOTICE, messageId: MESSAGE_ID, send: (a, ctx) => TOOLS.find((t) => t.name === 'cablegram_send')!.run(a, ctx) }),
   {
     name: 'cablegram_whoami',
     title: 'Who am I on CableGram',
@@ -414,6 +418,7 @@ const TOOL_SCOPES: Record<string, string> = {
   ...PLANNING_SCOPES,
   ...CONNECTION_SCOPES,
   ...TOPIC_SCOPES,
+  ...QUICK_SCOPES,
   cablegram_get_policy: 'messages:read', cablegram_check_inbox: 'messages:read', cablegram_ack: 'messages:read', cablegram_list_threads: 'messages:read', cablegram_get_thread: 'messages:read',
   cablegram_list_topics: 'messages:read', cablegram_list_contacts: 'messages:read', cablegram_get_conversation: 'messages:read', cablegram_search_messages: 'messages:read', cablegram_usage: 'messages:read',
   cablegram_menu: 'messages:read', cablegram_whoami: 'messages:read',
@@ -426,7 +431,9 @@ const TOOL_MODULES: Record<string, keyof import('./settings.js').Modules> = {
 };
 
 TOOLS.push(...lookTools(TOOLS, [TOOL_SCOPES, TOOL_MODULES, TOOL_EXTRA]));
-const toolList = TOOLS.map(listing);
+// The everyday tools come first: some apps show or keep only the first ones of a long list.
+const place = (n: string) => (BASIC.includes(n) ? BASIC.indexOf(n) : BASIC.length);
+const toolList = TOOLS.map(listing).sort((a, b) => place(a.name) - place(b.name));
 
 const rpcError = (id: unknown, code: number, message: string) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } });
 const rpcOk = (id: unknown, result: unknown) => ({ jsonrpc: '2.0', id, result });
@@ -442,7 +449,7 @@ async function dispatch(msg: any, ctx: Ctx): Promise<unknown | null> {
         protocolVersion: SUPPORTED_VERSIONS.includes(wanted) ? wanted : SUPPORTED_VERSIONS[0],
         capabilities: { tools: { listChanged: false }, prompts: { listChanged: false } },
         serverInfo: { name: 'cablegram', title: (await loadBrand(ctx.db, ctx.env)).name, version: '2.0.0' },
-        instructions: OPERATING_RULES,
+        instructions: SHORT_RULES,
       });
     }
     case 'ping':
@@ -458,7 +465,7 @@ async function dispatch(msg: any, ctx: Ctx): Promise<unknown | null> {
       return rpcOk(msg.id, { description: 'Start a CableGram session', messages: [{ role: 'user', content: { type: 'text', text: `${OPERATING_RULES}\n\nBegin now: call cablegram_get_policy, then cablegram_check_inbox, and follow the procedure above.` } }] });
     case 'tools/list': {
       const mods = await loadModules(ctx.db, ctx.env);
-      return rpcOk(msg.id, { tools: toolList.filter((t) => { const m = TOOL_MODULES[t.name]; return (!m || mods[m]) && (!ctx.me.scopes || ctx.me.grant_id || ctx.me.scopes.includes(TOOL_SCOPES[t.name] ?? '__never')); }) });
+      return rpcOk(msg.id, { tools: toolList.filter((t) => { const m = TOOL_MODULES[t.name]; return (!m || mods[m]) && (!ctx.basic || BASIC.includes(t.name)) && (!ctx.me.scopes || ctx.me.grant_id || ctx.me.scopes.includes(TOOL_SCOPES[t.name] ?? '__never')); }) });
     }
     case 'tools/call': {
       const tool = TOOLS.find((t) => t.name === currentToolName(msg.params?.name));

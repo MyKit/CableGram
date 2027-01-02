@@ -65,8 +65,7 @@ async function ensureSeeded(db: D1Database) {
   let p = seeded.get(key);
   if (!p) {
     p = (async () => {
-      const n = await db.prepare(`select count(*) as n from plans`).first<{ n: number }>();
-      if ((n?.n ?? 0) > 0) return;
+      if (await db.prepare(`select 1 as x from plans limit 1`).first()) return;
       const ts = nowIso();
       await db.batch([COMMUNITY_PLAN].map((s) => db.prepare(`insert or ignore into plans (id, name, tagline, audience, price_inr, price_usd, highlights, features, public, active, is_default, featured, sort, created_at, updated_at, eligibility) values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?15)`)
         .bind(s.id, s.name, s.tagline, s.audience, s.price_inr, s.price_usd, JSON.stringify(s.highlights), JSON.stringify(s.features), s.public ? 1 : 0, s.active ? 1 : 0, s.is_default ? 1 : 0, s.featured ? 1 : 0, s.sort, ts, s.eligibility)));
@@ -77,12 +76,13 @@ async function ensureSeeded(db: D1Database) {
   return p;
 }
 
-// The plan catalogue is read on almost every request (limits, features); cache it per isolate for a few seconds.
+// The plan catalogue is read on almost every request (limits, features); cache it per isolate for a minute.
+// A change made in the console shows at once where it was made and within a minute everywhere else.
 let planCache: { at: number; key: object; plans: PlanDef[] } | null = null;
 export function invalidatePlans() { planCache = null; }
 async function allPlans(db: D1Database): Promise<PlanDef[]> {
   const key = (db as any).__base ?? db;
-  if (planCache && planCache.key === key && Date.now() - planCache.at < 3000) return planCache.plans;
+  if (planCache && planCache.key === key && Date.now() - planCache.at < 60_000) return planCache.plans;
   await ensureSeeded(db);
   const plans = (await db.prepare(`select * from plans order by sort, price_inr`).all<any>()).results.map(toDef);
   planCache = { at: Date.now(), key, plans };

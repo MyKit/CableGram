@@ -88,3 +88,8 @@ export function network(ip: string) {
   const full = tail === undefined ? a : [...a, ...Array(Math.max(0, 8 - a.length - b.length)).fill('0'), ...b];
   return full.slice(0, 4).map((x) => x.replace(/^0+(?=.)/, '')).join(':');
 }
+
+/** A leading = + - @ would run as a formula when the file is opened in a spreadsheet. */
+const csvCell = (v: unknown) => { let s = v == null ? '' : String(v); if (typeof v !== 'number' && /^[=+\-@\t\r]/.test(s)) s = "'" + s; return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+export const toCsv = (cols: string[], rows: Record<string, unknown>[]) => [cols, ...rows.map((r) => cols.map((k) => r[k]))].map((l) => l.map(csvCell).join(',')).join('\r\n');
+export const csvHeaders = (name: string) => ({ 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="${name}-${new Date().toISOString().slice(0, 10)}.csv"`, 'cache-control': 'private, no-store' });

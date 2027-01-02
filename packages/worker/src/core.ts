@@ -318,7 +318,7 @@ export interface InboxParams {
 
 export type InboxRow = InboxMessage & { subject: string; topic_slug: string | null; topic_name: string | null; topic_instructions: string | null; route_state: string | null; route_dest: string | null; route_reason: string | null; sender_platform: string | null; room: { address: string; name: string; mine: boolean; guidelines: string } | null; from_my_topic: string | null; /** The rules of my topic this belongs to. */ topic_rules: RoomRules | null };
 
-export async function readInbox(db: D1Database, me: Me, p: InboxParams): Promise<{ messages: InboxRow[]; to_route: (InboxMessage & { subject: string })[]; cursor: string }> {
+export async function readInbox(db: D1Database, me: Me, p: InboxParams): Promise<{ messages: InboxRow[]; to_route: (InboxMessage & { subject: string })[]; cursor: string; /** How many were not fetched before. */ fresh: number }> {
   await endExpired(db, me.id);
   // "Pending" means not handled yet, and everything up to the floor is handled: older messages need not be read again.
   const floor = p.pending ? Number((await db.prepare(`select floor from inbox_floor where participant_id = ?1`).bind(me.id).first<{ floor: number }>())?.floor ?? 0) : 0;
@@ -330,7 +330,7 @@ export async function readInbox(db: D1Database, me: Me, p: InboxParams): Promise
   const fetchBatch = async () =>
     (
       await db.prepare(
-        `select ${MSG_COLS}, t.subject, case when c.status = 'allowed' or rm.thread_id is not null then 'contact' else 'unknown' end as sender_trust,
+        `select ${MSG_COLS}, t.subject, r.state as my_state, case when c.status = 'allowed' or rm.thread_id is not null then 'contact' else 'unknown' end as sender_trust,
                 rm.address as room_address, rm.name as room_name, rm.owner_id as room_owner, rm.settings as room_settings, ft.slug as from_my_topic, tr.settings as topic_settings, mr.state as route_state, mr.destination_id as route_dest, mr.reason as route_reason, tpc.slug as topic_slug, tpc.name as topic_name, tpc.instructions as topic_instructions, mv.platform as sender_platform
          ${MSG_FROM}
          join threads t on t.id = m.thread_id
@@ -376,15 +376,17 @@ export async function readInbox(db: D1Database, me: Me, p: InboxParams): Promise
       rows = await fetchBatch();
     }
   } finally { waiter?.close(); }
-  if (rows.length && !p.all) {
+  // Messages fetched before are marked already; asking again writes nothing.
+  const fresh = p.all ? [] : rows.filter((r) => !r.my_state);
+  if (fresh.length) {
     const byThread = new Map<string, number>();
-    for (const r of rows) byThread.set(r.thread_id, Math.max(byThread.get(r.thread_id) ?? 0, Number(r.id)));
+    for (const r of fresh) byThread.set(r.thread_id, Math.max(byThread.get(r.thread_id) ?? 0, Number(r.id)));
     await advanceMany(db, me.id, 'delivered', byThread);
     const ts = nowIso();
-    await db.batch(rows.flatMap((r) => [db.prepare(`insert or ignore into receipts (message_id, participant_id, state, updated_at) values (?1,?2,'delivered',?3)`).bind(r.id, me.id, ts), ...(me.platform ? [db.prepare(`insert or ignore into receipt_via (message_id, participant_id, platform) values (?1,?2,?3)`).bind(r.id, me.id, me.platform.name)] : [])]));
+    await db.batch(fresh.flatMap((r) => [db.prepare(`insert or ignore into receipts (message_id, participant_id, state, updated_at) values (?1,?2,'delivered',?3)`).bind(r.id, me.id, ts), ...(me.platform ? [db.prepare(`insert or ignore into receipt_via (message_id, participant_id, platform) values (?1,?2,?3)`).bind(r.id, me.id, me.platform.name)] : [])]));
   }
   const messages = rows.map((r) => ({ ...toMessage(r), sender_trust: r.sender_trust as 'contact' | 'unknown', subject: r.subject as string, topic_slug: r.topic_slug ?? null, topic_name: r.topic_name ?? null, topic_instructions: r.topic_instructions ?? null, route_state: r.route_state ?? null, route_dest: r.route_dest ?? null, route_reason: r.route_reason ?? null, sender_platform: r.sender_platform ?? null, room: r.room_address ? { address: r.room_address as string, name: r.room_name as string, mine: r.room_owner === me.id, guidelines: rulesOf(r.room_settings).guidelines } : null, from_my_topic: r.from_my_topic ?? null, topic_rules: r.topic_settings ? rulesOf(r.topic_settings) : null }));
-  return { messages, to_route: toRoute, cursor: String(messages.length ? messages[messages.length - 1]!.id : after) };
+  return { messages, fresh: fresh.length, to_route: toRoute, cursor: String(messages.length ? messages[messages.length - 1]!.id : after) };
 }
 
 /** A message plus its sender id, for routing. */
@@ -394,11 +396,10 @@ export async function loadMessageRow(db: D1Database, id: number) {
 }
 
 export async function ackMessage(db: D1Database, me: Me, id: number, state: 'read' | 'handled') {
-  const m = await db.prepare(`select m.id from messages m join thread_participants tp on tp.thread_id = m.thread_id and tp.participant_id = ?2 where m.id = ?1 and m.id > tp.since_id and (m.sender_id <> ?2 or exists (select 1 from message_topics s where s.message_id = m.id and s.self = 1))`).bind(id, me.id).first();
+  const m = await db.prepare(`select m.id, m.thread_id from messages m join thread_participants tp on tp.thread_id = m.thread_id and tp.participant_id = ?2 where m.id = ?1 and m.id > tp.since_id and (m.sender_id <> ?2 or exists (select 1 from message_topics s where s.message_id = m.id and s.self = 1))`).bind(id, me.id).first<{ id: number; thread_id: string }>();
   if (!m) throw new HttpError(404, 'not_found', 'message not found');
   await db.prepare(`insert into receipts (message_id, participant_id, state, updated_at) values (?1,?2,?3,?4) on conflict (message_id, participant_id) do update set state = excluded.state, updated_at = excluded.updated_at`).bind(id, me.id, state, nowIso()).run();
-  const t = await db.prepare(`select thread_id from messages where id = ?1`).bind(id).first<{ thread_id: string }>();
-  if (t) await advance(db, t.thread_id, me.id, 'read', id);
+  await advance(db, m.thread_id, me.id, 'read', id);
   // Reopening an old message must bring it back into the inbox. Moving the floor up can wait for about every tenth message.
   if (state === 'read') await db.prepare(`update inbox_floor set floor = ?2 where participant_id = ?1 and floor > ?2`).bind(me.id, id - 1).run();
   else if (Math.random() < 0.1) await advanceFloor(db, me.id);
@@ -423,13 +424,16 @@ async function afterSend(db: D1Database, me: Me, message: Message, emergency: bo
   const hooks: Array<() => Promise<unknown>> = [];
   try {
     const recips = (await db.prepare(`select p.id, p.handle, p.account_id, c.status as rel, pr.json as presence from thread_participants tp join participants p on p.id = tp.participant_id left join contacts c on c.owner_id = p.id and c.contact_id = ?2 left join presence pr on pr.account_id = p.account_id where tp.thread_id = ?1 and tp.participant_id <> ?2 and p.disabled = 0`).bind(message.thread_id, me.id).all<{ id: string; handle: string; account_id: string | null; rel: string | null; presence: string | null }>()).results;
-    hooks.push(() => emit(db, me.account_id, 'message.sent', { id: message.id, thread_id: message.thread_id, to: recips.map((r) => r.handle), intent: message.intent }));
+    // Few accounts use webhooks: one look for everybody instead of one each, which adds up in a big topic.
+    const accounts = [...new Set([me.account_id, ...recips.map((r) => r.account_id)].filter((x): x is string => !!x))];
+    const hooked = new Set((await db.prepare(`select distinct account_id from webhook_endpoints where active = 1 and account_id in (select value from json_each(?1))`).bind(JSON.stringify(accounts)).all<{ account_id: string }>()).results.map((x) => x.account_id));
+    if (me.account_id && hooked.has(me.account_id)) hooks.push(() => emit(db, me.account_id, 'message.sent', { id: message.id, thread_id: message.thread_id, to: recips.map((r) => r.handle), intent: message.intent }));
     const day = nowIso().slice(0, 10);
     for (const r of recips) {
       if (!r.account_id) continue;
       if (r.rel === 'blocked') continue;
       const acct = r.account_id;
-      hooks.push(() => emit(db, acct, emergency ? 'emergency.received' : 'message.received', { id: message.id, thread_id: message.thread_id, from: me.handle, intent: message.intent, emergency }));
+      if (hooked.has(acct)) hooks.push(() => emit(db, acct, emergency ? 'emergency.received' : 'message.received', { id: message.id, thread_id: message.thread_id, from: me.handle, intent: message.intent, emergency }));
       if (emergency) await notifyAccount(db, r.account_id, 'emergency', `EMERGENCY from @${me.handle}. Open it to read why.`, { from: me.handle });
       // Automatic away reply, once per thread per day, never to automated messages (avoids reply loops).
       if (inRoom || tag(message.metadata, 'auto')) continue; // and never into a topic, where everyone would get it

@@ -9,6 +9,7 @@ import { logActivity } from './core.js';
 import { answerRequest, cancelRequest, decideRequest, KINDS, listRequests, loadRules, requestConnection, saveRules, whoMay } from './connections.js';
 import { loadPresence, savePresence } from './presence.js';
 import { loadTopics } from './routing.js';
+import { createListener, LISTENER_APPS, listListeners, removeListener, WHAT } from './listeners.js';
 import { addDevice, listDevices, pushToDevices, removeDevice, vapid } from './webpush.js';
 import { loadBrand } from './settings.js';
 import { changePeople, listRooms, openTopic, roomDetail, saveRules as saveRoomRules } from './topics.js';
@@ -47,6 +48,11 @@ connectApi.put('/api/reach', async (c) => {
   await savePresence(db, id, { ...(await loadPresence(db, id)), directory: b }); await did(c, 'reach_changed', b);
   return c.json(b);
 });
+
+/** Wake-ups: programs next to an AI app that hear of new messages. */
+connectApi.get('/api/listeners', async (c) => c.json({ listeners: await listListeners(c.env.DB, c.get('accountId')), apps: Object.entries(LISTENER_APPS).map(([id, name]) => ({ id, name, what: WHAT[id as keyof typeof WHAT] })) }));
+connectApi.post('/api/listeners', async (c) => { const r = await createListener(c.env.DB, c.get('me'), await body(c), (c.env.PUBLIC_URL ?? new URL(c.req.url).origin).replace(/\/$/, '')); await did(c, 'wake_up_created', { app: r.app, topic: r.topic }); return c.json(r, 201); });
+connectApi.delete('/api/listeners/:id', async (c) => { await removeListener(c.env.DB, c.get('accountId'), c.req.param('id')); await did(c, 'wake_up_removed'); return c.json({ ok: true }); });
 
 connectApi.get('/api/push', async (c) => c.json({ key: (await vapid(c.env.DB, c.env)).pub, devices: await listDevices(c.env.DB, c.get('accountId')) }));
 connectApi.post('/api/push', async (c) => { if (!(await hit(c.env.DB, `pushadd:${c.get('accountId')}`, 30, 3600))) throw new HttpError(429, 'too_many_requests', 'try again later', untilNext(3600)); const b = await body(c), r = await addDevice(c.env.DB, c.get('accountId'), b); await did(c, 'push_device_added', { device: String(b.device ?? '').slice(0, 60) }); return c.json(r, 201); });

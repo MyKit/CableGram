@@ -6,7 +6,7 @@
 import type { AppCtx } from './auth.js';
 import { nowIso, sha256Hex } from './util.js';
 
-export const NOTICE_VERSION = '2026-12-30';
+export const NOTICE_VERSION = '2027-01-02';
 export const PURPOSES = [
   { key: 'terms_and_privacy', label: 'Terms of Service and Privacy Notice', required: true, description: 'Needed to create and run your account.' },
   { key: 'service_communication', label: 'Service emails', required: true, description: 'Security, billing and account emails. Cannot be turned off while you have an account.' },

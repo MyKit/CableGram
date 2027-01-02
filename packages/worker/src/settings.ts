@@ -26,9 +26,9 @@ export const MODULES = ['groups', 'handoff'] as const;
 export const Modules = z.object(Object.fromEntries(MODULES.map((m) => [m, z.boolean().optional()])) as Record<(typeof MODULES)[number], z.ZodOptional<z.ZodBoolean>>);
 export type Modules = Record<(typeof MODULES)[number], boolean>;
 
-// Settings are read on most requests; a short per-isolate cache keeps that to one read every few seconds.
+// Settings are read on most requests; a short per-isolate cache keeps that to one read every half minute.
 // Writes in this isolate invalidate immediately; other isolates pick changes up within TTL_MS.
-const TTL_MS = 3000;
+const TTL_MS = 30_000;
 type Cache = Map<string, { at: number; v: Record<string, unknown> | null }>;
 let caches = new WeakMap<object, Cache>();
 const cacheOf = (db: D1Database): Cache => { const k = (db as any).__base ?? db; let c = caches.get(k); if (!c) caches.set(k, (c = new Map())); return c; };

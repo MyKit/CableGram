@@ -18,7 +18,7 @@ import { editionOf, isSelfHosted } from './settings.js';
 import { extrasApi } from './extras-api.js';
 import { connectApi } from './connect-api.js';
 import { emailSite } from './digest.js';
-import { ADMIN_JS, APP_JS, CLASSIC_CSS, CLASSIC_HTML, CLASSIC_JS, INDEX_HTML, STYLE_CSS, SW_JS } from './ui.generated.js';
+import { ADMIN_JS, APP_JS, CLASSIC_CSS, CLASSIC_HTML, CLASSIC_JS, INDEX_HTML, STYLE_CSS, LISTEN_MJS, SW_JS } from './ui.generated.js';
 import { HttpError, nowIso, safeError, scrub, sha256Hex } from './util.js';
 import { loadBrand, loadModules, setRuntimeEnv } from './settings.js';
 import { DAILY, HOURLY, HOURLY_CRON, runJobs } from './jobs.js';
@@ -145,7 +145,7 @@ async function mcp(c: AppCtx, token: string | null, viaUrl = false) {
   const body = await c.req.json().catch(() => null);
   if (body === null) return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400);
   if (Array.isArray(body) && body.length > 1 && body.length <= 20) await limitToken(c.env, await sha256Hex(token!), body.length - 1); // the first was counted on arrival
-  const r = await handleMcp(body, { db: c.env.DB, me, waitUntil: waitUntilOf(c), env: c.env, origin: new URL(c.req.url).origin });
+  const r = await handleMcp(body, { db: c.env.DB, me, waitUntil: waitUntilOf(c), env: c.env, origin: new URL(c.req.url).origin, basic: c.req.query('tools') === 'basic' });
   // Token-in-URL is deprecated: the secret can leak through logs and screenshots. Clients should send a header.
   if (viaUrl) c.header('deprecation', 'true');
   return r.json === undefined ? c.body(null, r.status as 202) : c.json(r.json, r.status as 200);
@@ -183,6 +183,7 @@ app.get('/style.css', (c) => asset('text/css; charset=utf-8', STYLE_CSS)(c as Ap
 for (const [path, bytes] of [['/mail-logo.png', MAIL_LOGO], ['/icon-192.png', ICON_192], ['/icon-512.png', ICON_512], ['/apple-touch-icon.png', ICON_192], ['/badge.png', BADGE], ['/share.png', SHARE]] as const) app.get(path, (c) => c.body(bytes, 200, { 'content-type': 'image/png', 'cache-control': 'public, max-age=604800' }));
 
 // ---- installable app and notifications ---------------------------------------------------------------------------
+app.get('/listen.mjs', (c) => c.body(LISTEN_MJS.replace('__PUBLIC_URL__', () => (c.env.PUBLIC_URL ?? new URL(c.req.url).origin).replace(/\/$/, '')), 200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache', 'x-robots-tag': 'noindex' }));
 app.get('/sw.js', (c) => c.body(SW_JS, 200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' }));
 app.get('/manifest.webmanifest', async (c) => {
   const b = await loadBrand(c.env.DB, c.env);

@@ -9,7 +9,8 @@ async function readJson(c: { req: { text: () => Promise<string> } }): Promise<an
 import { z } from 'zod';
 import { AckRequest, SetContact } from '@cablegram/protocol';
 import type { Vars } from './env.js';
-import { authAgent, bearer, waitUntilOf, type AppCtx } from './auth.js';
+import { authAgent, bearer, clientIp, waitUntilOf, type AppCtx } from './auth.js';
+import { listenerEvents, pairListener } from './listeners.js';
 import { ackMessage, getMessages, getThread, listContacts, listThreads, logActivity, logInbox, readInbox, removeContact, sendMessage, setContact, verifyThread } from './core.js';
 import { HttpError, randomToken, sha256Hex } from './util.js';
 import { publicTopicsFor } from './routing.js';
@@ -18,6 +19,10 @@ import { createHandoff, listHandoffs, loadHandoff } from './handoff.js';
 
 /** The protocol HTTP API (/v1), authenticated with an agent token. Used by SDKs, scripts and the stdio MCP server. */
 export const agentApi = new Hono<Vars>();
+
+// Listeners have a key of their own, which opens nothing else (src/listeners.ts).
+agentApi.get('/v1/events', (c) => listenerEvents(c.env, bearer(c as AppCtx), { topic: c.req.query('topic'), after: c.req.query('after'), once: c.req.query('once') }));
+agentApi.post('/v1/listeners/pair', async (c) => c.json(await pairListener(c.env.DB, clientIp(c as AppCtx), await readJson(c)), 201));
 
 agentApi.use('/v1/*', async (c, next) => {
   const me = await authAgent(c as AppCtx, bearer(c as AppCtx));

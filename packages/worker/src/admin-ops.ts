@@ -11,7 +11,7 @@ import { DAILY, HOURLY, runJobs } from './jobs.js';
 import { launchChecks } from './launch.js';
 import { loadSetting, saveSetting } from './settings.js';
 import { callbackUrl, PROVIDERS } from './social.js';
-import { HttpError, nowIso, parseJson } from './util.js';
+import { csvHeaders, toCsv, HttpError, nowIso, parseJson } from './util.js';
 
 export const adminOps = new Hono<Vars>();
 const body = async (c: any) => c.req.json().catch(() => ({}));
@@ -112,11 +112,9 @@ adminOps.post('/api/admin/customers/:id/sign-out', async (c) => { const r = awai
 const EXPORTS: Record<string, string> = {
   customers: `select a.email, p.handle as username, a.created_at as joined, coalesce(ap.plan, '') as plan, m.country from accounts a left join participants p on p.account_id = a.id and p.kind <> 'service' left join account_plans ap on ap.account_id = a.id left join account_meta m on m.account_id = a.id order by a.created_at`,
 };
-/** A leading = + - @ would run as a formula when the file is opened in a spreadsheet. */
-const cell = (v: unknown) => { let s = v == null ? '' : String(v); if (typeof v !== 'number' && /^[=+\-@\t\r]/.test(s)) s = "'" + s; return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
 adminOps.get('/api/admin/export/:kind', async (c) => {
   const sql = Object.hasOwn(EXPORTS, c.req.param('kind')) ? EXPORTS[c.req.param('kind')]! : null;
   if (!sql) throw new HttpError(404, 'not_found', 'customers is the only list');
   const r = await rows(c.env.DB, `${sql} limit 20000`), cols = r.length ? Object.keys(r[0]) : [];
-  return c.body([cols, ...r.map((x) => cols.map((k) => x[k]))].map((l) => l.map(cell).join(',')).join('\r\n'), 200, { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="${c.req.param('kind')}-${nowIso().slice(0, 10)}.csv"`, 'cache-control': 'private, no-store' });
+  return c.body(toCsv(cols, r), 200, csvHeaders(c.req.param('kind')));
 });

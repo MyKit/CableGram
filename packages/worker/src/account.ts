@@ -36,6 +36,7 @@ export async function cutOff(db: D1Database, accountId: string, o: { keep?: stri
   return [
     db.prepare(`delete from sessions where account_id = ?1 and id_hash <> ?2`).bind(accountId, o.keep ?? ''),
     db.prepare(`delete from push_subscriptions where account_id = ?1`).bind(accountId),
+    db.prepare(`delete from listeners where account_id = ?1`).bind(accountId),
     db.prepare(`delete from oauth_tokens where grant_id in (select id from oauth_grants where account_id = ?1)`).bind(accountId),
     db.prepare(`delete from oauth_codes where account_id = ?1`).bind(accountId),
     db.prepare(`update oauth_grants set revoked_at = coalesce(revoked_at, ?2) where account_id = ?1`).bind(accountId, ts),

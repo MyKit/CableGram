@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 const read = (f) => readFileSync(new URL(`../public/${f}`, import.meta.url), 'utf8');
 // Several files are joined in order: shell.js and tokens.css give the app and the older pages the same sidebar and colours.
-const files = { INDEX_HTML: ['index.html'], SW_JS: ['sw.js'], APP_JS: ['shell.js', 'track.js', 'people.js', 'rooms.js', 'app.js'], ADMIN_JS: ['admin.js'], STYLE_CSS: ['tokens.css', 'style.css'], CLASSIC_HTML: ['classic.html'], CLASSIC_JS: ['shell.js', 'track.js', 'classic.js'], CLASSIC_CSS: ['tokens.css', 'classic.css'] };
+const files = { INDEX_HTML: ['index.html'], SW_JS: ['sw.js'], LISTEN_MJS: ['listen.mjs'], APP_JS: ['shell.js', 'track.js', 'people.js', 'rooms.js', 'app.js'], ADMIN_JS: ['admin.js'], STYLE_CSS: ['tokens.css', 'style.css'], CLASSIC_HTML: ['classic.html'], CLASSIC_JS: ['shell.js', 'track.js', 'classic.js'], CLASSIC_CSS: ['tokens.css', 'classic.css'] };
 const built = Object.fromEntries(Object.entries(files).map(([k, f]) => [k, f.map(read).join('\n')]));
 // Pages name each file with a fingerprint, so browsers can keep it for good and still get a new one after a release.
 const stamp = (into, path, of) => { const v = createHash('sha256').update(built[of]).digest('hex').slice(0, 10); built[into] = built[into].replaceAll(path, `${path}?v=${v}`); };

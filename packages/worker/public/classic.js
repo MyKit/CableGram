@@ -21,6 +21,7 @@ function h(tag, attrs, ...kids) {
 }
 /** Sets a control's value and returns nothing, so it can sit inside h(...) without leaking text into the page. */
 const setv = (el, v) => { el.value = v; return null; };
+const setValue = (el, v) => { el.value = v; return el; };
 const $ = (sel, root = document) => root.querySelector(sel);
 function render(...nodes) { $app.replaceChildren(...nodes); }
 
@@ -61,7 +62,11 @@ function copyBox(text, label) {
 
 // ---- auth screens ---------------------------------------------------------------------------------------------
 /** Signing in happens in the app; these pages only need the session it creates. */
-function authScreen() { location.href = '/app#/login'; }
+function authScreen() {
+  // A booking page somebody shared: come back to it after signing in.
+  if (/^#\/bookings\?filter=book&at=[\w.%-]+$/.test(location.hash)) sessionStorage.setItem('after_login', location.hash);
+  location.href = '/app#/login';
+}
 
 // ---- icons ----------------------------------------------------------------------------------------------------
 const ICONS = {
@@ -77,6 +82,7 @@ const ICONS = {
   plug: 'M12 22v-5 M9 8V2 M15 8V2 M18 8v5a6 6 0 0 1-12 0V8z',
   user: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2 M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8',
   check: 'M5 12l5 5L20 7',
+  store: 'M3 9l2-5h14l2 5M5 11v9h14v-9M9 20v-5h6v5',
   clock: 'M12 7v5l3 2 M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z',
   plus: 'M12 5v14 M5 12h14',
 };
@@ -98,7 +104,7 @@ async function logout() {
   // The next person at this browser must not get this account's notifications.
   await navigator.serviceWorker?.getRegistration('/app').then((r) => r?.pushManager.getSubscription()).then((s) => s?.unsubscribe()).catch(() => {});
   await api('POST', '/api/logout').catch(() => {});
-  sessionStorage.removeItem('cablegram_token'); state.session = null; state.token = ''; authScreen('login');
+  sessionStorage.removeItem('cablegram_token'); state.session = null; state.token = ''; location.href = '/app#/login';
 }
 
 function shell(active, ...content) {
@@ -190,9 +196,9 @@ async function pageThread(id) {
 }
 
 async function pageActivity() {
-  const { activity } = await api('GET', '/api/activity');
+  const d = await api('GET', '/api/activity'), { activity } = d;
   const fmt = (d) => Object.entries(d).map(([k, v]) => k + ': ' + (typeof v === 'object' ? JSON.stringify(v) : v)).join(', ');
-  shell('activity', h('h1', {}, 'Activity log'), h('p', { class: 'muted' }, 'Everything your agent and you did on CableGram, newest first.'),
+  shell('activity', pageHead('Activity log', 'Everything your agent and you did on CableGram, newest first.'),
     h('div', { class: 'card' }, activity.length === 0 ? h('p', { class: 'muted' }, 'Nothing yet.') : h('table', {},
       h('thead', {}, h('tr', {}, h('th', {}, 'When'), h('th', {}, 'Who'), h('th', {}, 'What'), h('th', {}, 'Details'))),
       h('tbody', {}, activity.map((a) => h('tr', {}, h('td', { title: when(a.at) }, timeAgo(a.at)), h('td', {}, h('span', { class: 'badge ' + (a.actor === 'agent' ? '' : a.actor === 'master' ? 'ok' : 'warn') }, a.actor)), h('td', {}, a.action.replace(/_/g, ' ')), h('td', { class: 'kv' }, fmt(a.detail))))))));

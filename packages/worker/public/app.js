@@ -113,6 +113,8 @@ const copyBtn = (text) => h('button', { class: 'btn small', type: 'button', oncl
 const act = (fn, msg, after, ask) => async (e) => { if (ask && !confirm(ask)) return; const b = e && e.currentTarget; if (b) b.disabled = true; try { const r = await fn(); if (msg) toast(typeof msg === 'function' ? msg(r) : msg); if (after) await after(r); } catch (x) { fail(x); } finally { if (b) b.disabled = false; } };
 
 // ---- boot and routing ---------------------------------------------------------------------------------------------
+/** Somebody opened a shared booking page before signing in. */
+function resume() { const to = sessionStorage.getItem('after_login'); if (!to) return false; sessionStorage.removeItem('after_login'); if (!/^#\/bookings\?/.test(to)) return false; location.href = '/app/classic' + to; return true; }
 async function boot() {
   try {
     const who = call('GET', '/api/session').catch(() => null), [pub, cfg] = await Promise.all([call('GET', '/api/public/brand'), call('GET', '/api/config')]);
@@ -120,6 +122,7 @@ async function boot() {
     Shell.setBrand(S.brand.color); clearBadge(); if (Push.can() && Notification.permission === 'granted') Push.reg().catch(() => {});
     document.title = S.brand.name;
     S.session = await who; if (S.session) Track.done('GET', '/api/session', null, S.session); // again, now that statistics know their ID
+    if (S.session && resume()) return;
   } catch (e) { render(h('div', { class: 'empty' }, h('p', {}, e.status ? 'The server has a problem right now. ' + e.message : 'The server cannot be reached. Check your internet connection, VPN or ad blocker.'), h('button', { class: 'btn primary', onclick: () => location.reload() }, 'Try again')));
     addEventListener('online', () => location.reload(), { once: true }); return;
   }
@@ -271,6 +274,7 @@ async function joined(r, q, password) {
   if (r.verify_email) return confirmScreen(r.verify_email.email, r.verify_email.sent, password, q);
   if (r.token) sessionStorage.setItem('agent_token', r.token);
   S.session = await api('GET', '/api/session');
+  if (resume()) return;
   if (goNext(q)) return;
   location.hash = r.token ? '#/settings/connect?welcome=1' : '#/topics';
   route();

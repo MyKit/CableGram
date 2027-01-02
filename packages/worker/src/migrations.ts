@@ -133,9 +133,28 @@ export const MIGRATIONS: Migration[] = [
       `create index if not exists permission_requests_account on permission_requests (account_id)`,
     ],
   },
+  {
+    // Small programs next to an AI app that hear of new messages (src/listeners.ts). Only hashes of their codes and keys are kept.
+    version: 21, name: 'listeners', sql: [
+      `create table if not exists listeners (id text primary key, account_id text not null, participant_id text not null, grant_id text, app text not null, topic text, code_hash text, code_expires text, token_hash text, created_at text not null, paired_at text, last_seen text)`,
+      `create unique index if not exists listeners_token on listeners (token_hash) where token_hash is not null`,
+      `create index if not exists listeners_code on listeners (code_hash) where code_hash is not null`,
+      `create index if not exists listeners_account on listeners (account_id)`,
+    ],
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;
+
+/** What every new isolate asks: one row, not the whole list. Changes are applied in order, so the newest one tells. */
+export async function newestVersion(db: D1Database): Promise<number> {
+  try {
+    return Number((await db.prepare(`select max(version) as v from schema_migrations`).first<{ v: number | null }>())?.v ?? 0);
+  } catch (e) {
+    if (/no such table/i.test(String((e as Error)?.message))) return 0;
+    throw e;
+  }
+}
 
 export async function appliedVersions(db: D1Database): Promise<Set<number>> {
   try {

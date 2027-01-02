@@ -74,3 +74,5 @@ details > summary { cursor: pointer; }
 .row > input:not([type=checkbox]):not([type=radio]), .row > select { width: auto; flex: 1 1 150px; min-width: 0; }
 input[type=checkbox], input[type=radio] { width: 16px; height: 16px; flex: none; accent-color: var(--brand); }
 .card > h2:not(:first-child), .card > h3:not(:first-child) { margin-top: 24px; }
+
+.slot-day { border-top: 1px solid var(--line); padding: 10px 0; } .slot-day summary { cursor: pointer; font-weight: 550; } .mid { text-align: center; }

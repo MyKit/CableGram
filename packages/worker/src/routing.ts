@@ -214,6 +214,8 @@ export async function claimForRouting(db: D1Database, me: Me, limit = 5): Promis
   if (!me.account_id) return [];
   const now = Date.now();
   const iso = (ms: number) => new Date(ms).toISOString();
+  // Nearly always there is nothing to sort: one look instead of two updates and a list.
+  if (!(await db.prepare(`select 1 as x from message_routes where participant_id = ?1 and state = 'unrouted' limit 1`).bind(me.id).first())) return [];
   await db.prepare(`update message_routes set state = 'routed', destination_id = null, reason = 'fallback: nobody routed it in ${FALLBACK_MINUTES} minutes', routed_by = 'system' where participant_id = ?1 and state = 'unrouted' and created_at < ?2`).bind(me.id, iso(now - FALLBACK_MINUTES * 60_000)).run();
   const claimant = me.destination_id ?? 'default';
   const cutoff = iso(now - CLAIM_MINUTES * 60_000);

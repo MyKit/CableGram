@@ -212,8 +212,9 @@ export async function cancelRequest(db: D1Database, me: Me, id: string) {
 }
 
 /** Incoming requests to decide, and what became of mine. A hold is not shown to the person who asked. */
-export async function listRequests(db: D1Database, me: Me) {
-  await endExpired(db, me.id);
+/** `checked`: the caller has just ended what had expired. */
+export async function listRequests(db: D1Database, me: Me, checked = false) {
+  if (!checked) await endExpired(db, me.id);
   const [inn, out] = await Promise.all([
     db.prepare(`select q.id, p.handle, p.display_name, q.note, q.status, q.qa, q.created_at, q.updated_at from connection_requests q join participants p on p.id = q.from_id and p.disabled = 0 where q.to_id = ?1 and q.status in ${OPEN} order by q.status = 'held', q.updated_at desc limit 100`).bind(me.id).all<any>(),
     db.prepare(`select q.id, p.handle, q.note, q.status, q.qa, q.created_at, q.updated_at from connection_requests q join participants p on p.id = q.to_id where q.from_id = ?1 and q.status in ('pending','held','asked','approved','rejected') order by q.created_at desc limit 50`).bind(me.id).all<any>(),

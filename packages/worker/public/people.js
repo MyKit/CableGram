@@ -140,7 +140,7 @@ const PLAN_OK = { yes: ['Works', 'ok'], no: ['Not possible', 'bad'], admin: ['Ad
 /** Which plans of this app can connect. */
 const plansTable = (a) => (a.plans.length ? h('div', { class: 'can' }, a.plans.map((p) => h('div', {}, h('b', {}, p.name), h('span', { class: 'badge ' + PLAN_OK[p.ok][1] }, PLAN_OK[p.ok][0]), p.note ? h('span', { class: 'muted small' }, p.note) : null))) : null);
 async function setConnect(tab, q) {
-  const [{ connections }, g] = await Promise.all([api('GET', '/api/connections'), api('GET', '/api/public/connect')]);
+  const [{ connections }, g, wakes, rooms] = await Promise.all([api('GET', '/api/connections'), api('GET', '/api/public/connect'), api('GET', '/api/listeners'), api('GET', '/api/rooms')]);
   const token = sessionStorage.getItem('agent_token'), out = h('div'), panel = h('div', { class: 'guide' });
   const show = (t) => out.replaceChildren(h('div', { class: 'banner ok' }, 'Your agent token (shown once, keep it secret):'), h('pre', {}, t), h('p', { class: 'small' }, 'Send it as the header ', h('code', {}, 'Authorization: Bearer <token>'), ' to ', h('code', {}, g.address), ' (Streamable HTTP).'));
   if (token) { show(token); sessionStorage.removeItem('agent_token'); }
@@ -158,6 +158,23 @@ async function setConnect(tab, q) {
   settingsShell(tab, q.get('welcome') ? h('div', { class: 'banner ok' }, 'Welcome! Connect your AI app, then ask it to check your messages.') : null,
     h('div', { class: 'card' }, h('h2', {}, 'Connect an AI app'), h('p', { class: 'muted' }, 'Which app do you use?'), pick, panel),
     h('div', { class: 'card' }, h('h2', {}, 'Connected apps'), connections.length ? connections.map((x) => h('div', { class: 'list-row' }, h('div', { class: 'grow' }, h('b', {}, x.name), h('div', { class: 'muted small' }, (x.scopes.includes('agent') ? 'may do everything your assistant can' : 'messages, contacts, topics and handoffs') + (x.agent ? ' · as ' + x.agent : '') + ' · ' + (x.last_used_at ? 'used ' + ago(x.last_used_at) : 'not used yet')), x.extra.length ? h('div', { class: 'small mt' }, 'You also allowed it to:', x.extra.map((p) => h('div', { class: 'row' }, h('span', { class: 'grow' }, p.may), h('button', { class: 'btn small', onclick: act(() => api('DELETE', `/api/connections/${x.id}/permissions/${encodeURIComponent(p.scope)}`), 'Taken back.', () => setConnect(tab, q)) }, 'Take back')))) : null), h('button', { class: 'btn small danger', onclick: act(() => api('DELETE', '/api/connections/' + x.id), 'Disconnected.', () => setConnect(tab, q)) }, 'Disconnect'))) : h('p', { class: 'muted' }, 'None yet.')),
+    wakeCard(wakes, rooms),
     h('details', { class: 'card', open: !!token }, h('summary', {}, 'Connect with a token instead'), h('p', { class: 'muted' }, 'For servers and tools that cannot open a sign-in page. For anything you share, use a limited API key from API and webhooks.'), out,
       h('button', { class: 'btn mt', onclick: act(async () => show((await api('POST', '/api/agent/rotate-token')).token), null, null, 'Create a new token? The old one stops working.') }, 'Create a new agent token')));
+}
+
+/** Wake-ups: an AI app on this person's computer is told when a message arrives. */
+function wakeCard({ listeners, apps }, rooms) {
+  const app = h('select', {}, apps.map((a) => h('option', { value: a.id }, a.name))), what = h('p', { class: 'muted small' }), out = h('div', { 'aria-live': 'polite' });
+  const topic = h('select', {}, h('option', { value: '' }, 'All my messages'), [...rooms.mine, ...rooms.joined].map((t) => h('option', { value: t.address }, t.address)));
+  const say = () => { what.textContent = apps.find((a) => a.id === app.value).what; out.replaceChildren(); }; app.addEventListener('change', say); topic.addEventListener('change', say); say();
+  const line = (t) => h('div', { class: 'row cmd' }, h('code', { class: 'code grow' }, t), copyBtn(t));
+  return h('div', { class: 'card' }, h('h2', {}, 'Wake-ups'), h('p', { class: 'muted' }, 'Let an AI app on your computer know when a message arrives in a topic you are in. It hears who wrote and where, never the text. Strangers and suspicious messages do not wake it.'),
+    listeners.map((l) => h('div', { class: 'list-row' }, h('div', { class: 'grow' }, h('b', {}, l.name), h('div', { class: 'muted small' }, (l.topic || 'all messages') + ' · ' + (l.last_seen ? 'listening, last seen ' + ago(l.last_seen) : 'not used yet'))),
+      h('button', { class: 'btn small', onclick: act(() => api('DELETE', '/api/listeners/' + l.id), 'Removed.', null, 'Remove this wake-up? The app is no longer told about new messages.') }, 'Remove'))),
+    h('div', { class: 'grid g2 mt' }, field('App', app), field('Listen to', topic)), what,
+    h('button', { class: 'btn primary', onclick: act(async () => {
+      const r = await api('POST', '/api/listeners', { app: app.value, topic: topic.value || undefined });
+      out.replaceChildren(h('p', { class: 'mt' }, r.where), ...r.commands.map(line), h('p', { class: 'muted small' }, `The code ${r.code} works once, for ${r.valid_minutes} minutes.`));
+    }) }, 'Get the commands'), out);
 }

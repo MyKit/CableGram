@@ -292,17 +292,18 @@ const WAITING = `(select count(*) from messages m join thread_participants tp on
 const PEOPLE = `(select count(*) from topic_members k where k.topic_id = t.id and k.status = 'approved')`;
 
 export async function listRooms(db: D1Database, me: Me) {
-  const mine = me.account_id ? (await db.prepare(`select t.id, t.slug, t.name, t.description, t.visibility, r.thread_id, th.updated_at, ${PEOPLE} + 1 as people, (select count(*) from topic_members k where k.topic_id = t.id and k.status = 'waiting') as requests, ${WAITING} as waiting
-    from topics t left join topic_rooms r on r.topic_id = t.id left join threads th on th.id = r.thread_id where t.account_id = ?2 order by coalesce(th.updated_at, t.created_at) desc limit 1000`).bind(me.id, me.account_id).all<any>()).results : [];
-  const theirs = (await db.prepare(`select t.slug, t.name, t.description, p.handle as owner, k0.status, r.thread_id, th.updated_at, ${PEOPLE} + 1 as people, ${WAITING} as waiting, t.visibility = 'public' and (coalesce(e.access, 'contacts') = 'anyone' or exists (select 1 from contacts c where c.owner_id = p.id and c.contact_id = ?1 and c.status = 'allowed')) as visible
+  const mineQ = me.account_id ? db.prepare(`select t.id, t.slug, t.name, t.description, t.visibility, r.thread_id, th.updated_at, ${PEOPLE} + 1 as people, (select count(*) from topic_members k where k.topic_id = t.id and k.status = 'waiting') as requests, ${WAITING} as waiting
+    from topics t left join topic_rooms r on r.topic_id = t.id left join threads th on th.id = r.thread_id where t.account_id = ?2 order by coalesce(th.updated_at, t.created_at) desc limit 1000`).bind(me.id, me.account_id).all<any>() : null;
+  const theirsQ = db.prepare(`select t.slug, t.name, t.description, p.handle as owner, k0.status, r.thread_id, th.updated_at, ${PEOPLE} + 1 as people, ${WAITING} as waiting, t.visibility = 'public' and (coalesce(e.access, 'contacts') = 'anyone' or exists (select 1 from contacts c where c.owner_id = p.id and c.contact_id = ?1 and c.status = 'allowed')) as visible
     from topic_members k0 join topics t on t.id = k0.topic_id join participants p on p.account_id = t.account_id and p.kind <> 'service' and p.disabled = 0 left join topic_ext e on e.topic_id = t.id left join topic_rooms r on r.topic_id = t.id left join threads th on th.id = r.thread_id
-    where k0.participant_id = ?1 and k0.status in ('approved','invited','waiting') order by coalesce(th.updated_at, k0.created_at) desc limit 500`).bind(me.id).all<any>()).results;
+    where k0.participant_id = ?1 and k0.status in ('approved','invited','waiting') order by coalesce(th.updated_at, k0.created_at) desc limit 500`).bind(me.id).all<any>();
+  const [m, j, toDecide] = await Promise.all([mineQ, theirsQ, roomRequests(db, me)]), mine = m?.results ?? [], theirs = j.results;
   const view = (r: any) => ({ address: addressOf(r.owner, r.slug), owner: r.owner, name: r.name, thread_id: r.thread_id, people: Number(r.people), waiting: Number(r.waiting), updated_at: r.updated_at });
   return {
     mine: mine.map((r) => ({ id: r.id as string, address: addressOf(me.handle, r.slug), slug: r.slug as string, name: r.name as string, description: r.description as string, visibility: r.visibility as string, thread_id: r.thread_id as string | null, people: Number(r.people), requests: Number(r.requests), waiting: Number(r.waiting), updated_at: r.updated_at as string | null })),
     joined: theirs.filter((r) => r.status === 'approved').map(view),
     invitations: theirs.filter((r) => r.status === 'invited').map((r) => ({ address: addressOf(r.owner, r.slug), owner: r.owner as string, name: r.name as string })),
-    to_decide: await roomRequests(db, me),
+    to_decide: toDecide,
     // A topic I cannot see is not confirmed here either.
     asked: theirs.filter((r) => r.status === 'waiting' && r.visible).map((r) => ({ address: addressOf(r.owner, r.slug), owner: r.owner as string })),
   };

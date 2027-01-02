@@ -55,6 +55,7 @@ export async function recordPlatform(db: D1Database, participantId: string, dest
   if (!p) return;
   const now = new Date().toISOString();
   await db.prepare(`insert into agent_clients (participant_id, destination_id, client_name, client_version, first_seen, last_seen) values (?1,?2,?3,?4,?5,?5)
-    on conflict (participant_id, destination_id) do update set client_name = excluded.client_name, client_version = excluded.client_version, last_seen = excluded.last_seen`)
-    .bind(participantId, destinationId ?? '', p.name, p.version, now).run();
+    on conflict (participant_id, destination_id) do update set client_name = excluded.client_name, client_version = excluded.client_version, last_seen = excluded.last_seen
+    where agent_clients.client_name <> excluded.client_name or agent_clients.client_version is not excluded.client_version or agent_clients.last_seen < ?6`)
+    .bind(participantId, destinationId ?? '', p.name, p.version, now, new Date(Date.now() - 600_000).toISOString()).run(); // the same app again: at most every 10 minutes
 }

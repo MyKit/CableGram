@@ -1,4 +1,4 @@
-import { LATEST_VERSION, appliedVersions, migrate } from './migrations.js';
+import { LATEST_VERSION, appliedVersions, migrate, newestVersion } from './migrations.js';
 
 /** The baseline schema. Do not change it: later changes go into migrations.ts. */
 const DDL = [
@@ -72,8 +72,8 @@ export function ensureSchema(db: D1Database): Promise<void> {
   let p = ready.get(key);
   if (!p) {
     p = (async () => {
+      if ((await newestVersion(db)) >= LATEST_VERSION) return;
       const applied = await appliedVersions(db);
-      if (applied.has(LATEST_VERSION)) return;
       if (!applied.has(1)) await db.batch(DDL.map((s) => db.prepare(s)));
       await migrate(db, applied);
     })();
