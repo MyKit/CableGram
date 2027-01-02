@@ -107,10 +107,19 @@ async function logout() {
   sessionStorage.removeItem('cablegram_token'); state.session = null; state.token = ''; location.href = '/app#/login';
 }
 
+/** The same line as at the top of /app (people.js), for the older pages. */
+function phoneTip() {
+  const get = () => { try { return Number(localStorage.getItem('tip-until') || 0); } catch { return 0; } };
+  if (Date.now() < get()) return null;
+  const small = innerWidth <= 900, host = location.host, box = h('div', { class: 'banner', hidden: true }, small ? 'Get a notification on this phone for every new message, request and reminder. ' : ['You can also open ', h('b', {}, host), ' in your phone’s browser and turn on notifications, to follow every message and hear at once when somebody writes. '],
+    h('a', { href: '/app#/settings/notifications' }, small ? 'Turn on' : 'Notifications'), ' · ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); try { localStorage.setItem('tip-until', String(Date.now() + 14 * 86400_000)); } catch { /* private window */ } box.remove(); } }, 'Not now'));
+  (state.devices = state.devices || api('GET', '/api/push')).then(({ devices }) => { box.hidden = devices.some((d) => /on (Android|iPhone|iPad)$/.test(d.device)); }).catch(() => {});
+  return box;
+}
 function shell(active, ...content) {
   const [key, label, href] = BELONGS[active] || [active];
   const f = Shell.frame(key, { brand: state.brand, modules: state.modules, session: state.session, logout, waiting: state.waiting });
-  f.main.append(h('div', { class: 'content' }, h('div', { id: 'flash' }), href ? h('a', { class: 'crumb', href }, Shell.icon('back', 15), label) : null, ...content));
+  f.main.append(h('div', { class: 'content' }, h('div', { id: 'flash' }), phoneTip(), href ? h('a', { class: 'crumb', href }, Shell.icon('back', 15), label) : null, ...content));
   render(f.root);
 }
 

@@ -329,11 +329,11 @@ function guardianScreen() {
     h('h3', {}, 'Your data'), h('button', { class: 'btn', onclick: () => download('/api/account/export') }, 'Download my data'), field('Password, to delete the account', pw),
     h('div', { class: 'row mt' }, h('button', { class: 'btn danger', onclick: async () => { try { await api('DELETE', '/api/account', { password: pw.value }); S.session = null; location.href = '/'; } catch (e) { fail(e); } } }, 'Delete account'), h('button', { class: 'btn', onclick: logout }, 'Sign out'))));
 }
-async function logout() { await Push.off().catch(() => {}); await api('POST', '/api/logout').catch(() => {}); S.session = null; S.seen.clear(); memo.clear(); location.hash = '#/login'; route(); }
+async function logout() { await Push.off().catch(() => {}); await api('POST', '/api/logout').catch(() => {}); S.session = null; S.reached = null; S.seen.clear(); memo.clear(); location.hash = '#/login'; route(); }
 
 // ---- shell -----------------------------------------------------------------------------------------------------------
 /** Puts content into the frame. `bare` content brings its own layout (chats). */
-function page(active, ...content) { mount(active, h('div', { class: 'page' }, notice(), ...content)); }
+function page(active, ...content) { mount(active, h('div', { class: 'page' }, notice(), tip(active), ...content)); }
 const notice = () => (S.announcement ? h('div', { class: 'banner' + (S.announcement.level === 'warn' ? ' warn' : ''), role: 'status' }, S.announcement.text) : null);
 function mount(active, content) {
   const f = Shell.frame(active, { brand: S.brand, modules: S.modules, session: S.session, logout, waiting: S.waiting, requests: S.requests });
@@ -352,7 +352,7 @@ async function chats(handle, threadId) {
   const search = inp({ type: 'search', placeholder: 'Search messages', 'aria-label': 'Search messages' });
   const paneEl = h('section', { class: 'pane' }, handle || threadId ? h('div', { class: 'page' }, ghost(3)) : null);
   mount('chats', h('div', { class: 'chat' + (handle || threadId ? ' has-pane' : '') },
-    h('section', { class: 'list', 'aria-label': 'Conversations' }, h('div', { class: 'list-head' }, h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Chats'), h('button', { class: 'btn small primary', title: 'New chat', 'aria-label': 'New chat', onclick: newChat }, icon('plus', 16), 'New chat'), Shell.foldBtn('list')), search, notice(), handle || threadId ? null : startCard()), listEl), paneEl));
+    h('section', { class: 'list', 'aria-label': 'Conversations' }, h('div', { class: 'list-head' }, h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Chats'), h('button', { class: 'btn small primary', title: 'New chat', 'aria-label': 'New chat', onclick: newChat }, icon('plus', 16), 'New chat'), Shell.foldBtn('list')), search, notice(), handle || threadId || innerWidth > 900 ? null : startCard()), listEl), paneEl));
   const loadList = async () => {
     const r = await api('GET', '/api/chat/conversations');
     S.convs = r.contacts;

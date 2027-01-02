@@ -10,7 +10,7 @@ import { loadMessageRow, ackMessage, getMessages, getThread, listThreads, logAct
 import { OPERATING_RULES, Policy, SHORT_RULES, loadPolicy, savePolicy } from './policy.js';
 import { screenText } from './screen.js';
 import { advise, quickReplies, LOOP_LIMIT } from './advice.js';
-import { EVENT_CATALOG, enableNotifications, eventEnabled, loadNotify, notifyAccount, saveNotify } from './notify.js';
+import { EVENT_CATALOG, enableNotifications, eventEnabled, loadNotify, notifyAccount, notifySent, saveNotify } from './notify.js';
 import { planOf, usageReport } from './plans.js';
 import { chatContacts, chatConversation, chatSearch } from './chat.js';
 import { knownPlatform, platformFromClientInfo, recordPlatform } from './platform.js';
@@ -182,6 +182,8 @@ const TOOLS: Tool[] = [
       }
       const sent = await sendTo(db, me, msg, { waitUntil: ctx.waitUntil, approved: !!master_approved && (!me.scopes || me.scopes.includes('contacts:manage')) });
       for (const { result: r } of sent) if (r) await logActivity(db, me.account_id, 'agent', 'message_sent', { thread_id: r.message.thread_id, intent: r.message.intent, seq: r.message.seq, master_approved: !!master_approved, duplicate: r.duplicate, ...(msg.from_topic ? { topic: msg.from_topic } : {}) });
+      const told = notifySent(db, me, [...new Set(sent.filter((x) => x.result && !x.result.duplicate).map((x) => x.result!.message.thread_id))]);
+      if (ctx.waitUntil) ctx.waitUntil(told); else await told;
       const view = (r: NonNullable<(typeof sent)[number]['result']>) => ({ message_id: r.message.id, thread_id: r.message.thread_id, seq: r.message.seq, duplicate: r.duplicate });
       const tip = msg.from_topic ? {} : { tip: 'Next time also say which of your topics this chat is (from_topic); cablegram_open_topic finds or makes it.' };
       if (!chat) Object.assign(tip, firstUse(me, policy));

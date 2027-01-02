@@ -19,6 +19,7 @@ import { assertCap, assertSeat, capLimit, insertCapped, planOf } from './plans.j
 import { MAX_DESTINATIONS, TopicInput, deleteTopic, loadDestinations, loadTopics, upsertTopic } from './routing.js';
 import { splitAddress } from './topics.js';
 import { listChats } from './chats.js';
+import { INDEX_HTML } from './ui.generated.js';
 import { screenText } from './screen.js';
 import { loadBrand, loadSecurity } from './settings.js';
 import { loadPresence, parsePresence } from './presence.js';
@@ -67,7 +68,9 @@ async function startSession(c: AppCtx, accountId: string) {
 // ---- public ---------------------------------------------------------------------------------------------------
 /** An administrator can close sign-up (Admin console > Platform settings > Access); otherwise the deployment decides. */
 const signupMode = async (env: Vars['Bindings']) => ((await loadSignup(env.DB, env)).open ? (env.SIGNUP_CODE ? 'code' : 'open') : 'closed');
-webApi.get('/api/config', async (c) => c.json({ email_signup: await canConfirmByEmail(c.env), social: socialProviders(c.env), email_codes: await canSendEmail(c.env) || c.env.ENVIRONMENT !== 'production', signup: await signupMode(c.env), signup_code_required: !!c.env.SIGNUP_CODE, analytics_id: analyticsId(c.env), public_url: publicUrl(c as AppCtx) }));
+/** Fingerprint of the app's files: an app that has been open for long sees that there is a newer one. */
+const UI_VERSION = [...INDEX_HTML.matchAll(/\?v=(\w+)/g)].map((m) => m[1]).join('.');
+webApi.get('/api/config', async (c) => c.json({ email_signup: await canConfirmByEmail(c.env), social: socialProviders(c.env), email_codes: await canSendEmail(c.env) || c.env.ENVIRONMENT !== 'production', signup: await signupMode(c.env), signup_code_required: !!c.env.SIGNUP_CODE, analytics_id: analyticsId(c.env), public_url: publicUrl(c as AppCtx), ui: UI_VERSION }));
 
 /**
  * Creates an account, for the sign-up form and for "Continue with Google/GitHub" (`social`: the identity

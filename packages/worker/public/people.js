@@ -78,9 +78,9 @@ const Push = {
     // A subscription made with another key cannot be used by this server.
     if (sub && btoa(String.fromCharCode(...new Uint8Array(sub.options.applicationServerKey || []))) !== btoa(String.fromCharCode(...raw))) { await sub.unsubscribe(); sub = null; }
     sub = sub || (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: raw }));
-    const j = sub.toJSON(); await api('POST', '/api/push', { endpoint: j.endpoint, keys: { p256dh: j.keys.p256dh, auth: j.keys.auth }, device: Push.device() });
+    const j = sub.toJSON(); await api('POST', '/api/push', { endpoint: j.endpoint, keys: { p256dh: j.keys.p256dh, auth: j.keys.auth }, device: Push.device() }); S.reached = null;
   },
-  async off() { const s = await Push.current(); if (!s) return; const id = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s.endpoint)))].map((b) => b.toString(16).padStart(2, '0')).join(''); await s.unsubscribe(); await api('DELETE', '/api/push/' + id).catch(() => {}); },
+  async off() { S.reached = null; const s = await Push.current(); if (!s) return; const id = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s.endpoint)))].map((b) => b.toString(16).padStart(2, '0')).join(''); await s.unsubscribe(); await api('DELETE', '/api/push/' + id).catch(() => {}); },
 };
 /** Chrome and Edge offer to install the app; keep the offer until somebody asks for it. */
 let installOffer = null; window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installOffer = e; for (const b of document.querySelectorAll('.install')) b.hidden = false; });
@@ -104,18 +104,43 @@ async function eventsCard() {
 // ---- on a phone ----------------------------------------------------------------------------------------------------------------
 const installed = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 const local = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* private window */ } } };
-/** Shown above the chats on a phone until notifications are on or the person says no. */
+const PHONE = /on (Android|iPhone|iPad)$/, TIP_DAYS = 14;
+/**
+ * The line at the top of the portal. On a computer: cablegram.in also works on your phone. On a phone: turn notifications on.
+ * It goes away once that is done, and for two weeks when somebody says "Not now".
+ */
 function startCard() {
-  if (innerWidth > 900 || local.get('start-card') === 'no') return null;
-  const box = h('div', { class: 'start-card', hidden: true }), ios = Push.needsInstall();
-  if (!ios && (!Push.can() || Notification.permission === 'denied')) return null;
-  Promise.resolve(Push.current()).catch(() => null).then((on) => {
-    if (on) return; box.hidden = false;
-    box.replaceChildren(h('b', {}, ios ? 'Put it on your home screen' : 'Know when someone writes'), h('p', {}, ios ? ['Tap ', h('b', {}, 'Share'), ', then ', h('b', {}, 'Add to Home Screen'), '. Open it from there and we can notify you.'] : 'Get a notification for new messages and requests. You can approve or reject right from it.'),
-      h('div', { class: 'row' }, ios ? null : h('button', { class: 'btn small primary', onclick: act(async () => { await Push.on(); Track.event('push_enabled'); box.remove(); }, 'Notifications are on.') }, 'Turn on'), h('button', { class: 'btn small install', hidden: !installOffer, onclick: installNow }, 'Install the app'), h('button', { class: 'btn small quiet', onclick: () => { local.set('start-card', 'no'); box.remove(); } }, 'Not now')));
-  });
+  const small = innerWidth <= 900, ios = Push.needsInstall(), able = Push.can() && Notification.permission !== 'denied';
+  if (Date.now() < Number(local.get('tip-until') || 0) || (small && (local.get('start-card') === 'no' || (!ios && !able)))) return null;
+  const box = h('aside', { class: 'start-card', hidden: true, 'aria-label': 'Notifications on your phone' });
+  const draw = ({ here, phone }) => {
+    if (small ? here : phone) return;
+    const on = ios || here || !able ? null : h('button', { class: 'btn small' + (small ? ' primary' : ''), onclick: act(async () => { await Push.on(); Track.event('push_enabled'); if (small) box.remove(); else on.remove(); }, 'Notifications are on.') }, small ? 'Turn on' : 'Turn on for this computer too');
+    box.hidden = false;
+    box.replaceChildren(...(small ? [h('b', {}, ios ? 'Put it on your home screen' : 'Know when someone writes'), h('p', {}, ios ? ['Tap ', h('b', {}, 'Share'), ', then ', h('b', {}, 'Add to Home Screen'), '. Open it from there and turn notifications on.'] : 'Follow your messages here, and get a notification for every new message, request and reminder. You can approve or reject right from it.')]
+      : [h('b', {}, `Take ${S.brand.name} with you on your phone`), h('p', {}, 'Open ', h('b', {}, new URL(S.config.public_url || location.origin).host), ' in your phone’s browser, sign in and turn on notifications. You can then follow every message that comes in or goes out, and get a notification when a friend or colleague writes to you or sends a request, and when a reminder is due.'), h('p', { class: 'small' }, 'On an iPhone, first tap Share, then Add to Home Screen, and open it from there.')]),
+      h('div', { class: 'row' }, on, small ? h('button', { class: 'btn small install', hidden: !installOffer, onclick: installNow }, 'Install the app') : null, h('a', { class: 'btn small', href: '#/settings/notifications' }, 'Choose what to hear about'), h('button', { class: 'btn small quiet', onclick: () => { local.set('tip-until', String(Date.now() + TIP_DAYS * 86400_000)); for (const x of document.querySelectorAll('.start-card')) x.remove(); } }, 'Not now')));
+  };
+  if (S.reached) draw(S.reached);
+  else Promise.all([Promise.resolve(Push.current()).catch(() => null), call('GET', '/api/push')]).then(([mine, { devices }]) => { S.reached = { here: !!mine && devices.length > 0, phone: devices.some((d) => PHONE.test(d.device)) }; draw(S.reached); }).catch(() => {});
   return box;
 }
+/** The line belongs on every page except those that already show the same switches. */
+const tip = (active) => (active === 'me' || location.hash.startsWith('#/settings/notifications') ? null : startCard());
+
+// ---- staying up to date -----------------------------------------------------------------------------------------------------------
+/** An installed app can stay open for weeks. When it comes back to the front and there is a newer version, it loads that one. */
+const uiVersion = [...document.querySelectorAll('link[rel=stylesheet],script[src]')].map((x) => /\?v=(\w+)/.exec(x.href || x.src)?.[1]).filter(Boolean).join('.');
+let uiChecked = Date.now();
+async function stayCurrent() {
+  if (document.visibilityState !== 'visible' || Date.now() - uiChecked < 300_000) return; uiChecked = Date.now();
+  const { ui } = await call('GET', '/api/config').catch(() => ({}));
+  if (!ui || ui === uiVersion) return;
+  if (editing()) { uiChecked = 0; return; } // never throw away what somebody is writing; look again next time
+  try { if (sessionStorage.getItem('ui-loaded') === ui) return; sessionStorage.setItem('ui-loaded', ui); } catch { return; }
+  location.reload();
+}
+document.addEventListener('visibilitychange', stayCurrent); addEventListener('focus', stayCurrent);
 /** Everything that is not a chat, a request or a question: one list, short words. */
 async function meScreen() {
   const a = S.session.agent, [r, n, mine] = await Promise.all([api('GET', '/api/reach'), api('GET', '/api/notify'), Promise.resolve(Push.current()).catch(() => null)]);
@@ -127,9 +152,9 @@ async function meScreen() {
   page('me', h('div', { class: 'me-top' }, h('div', { class: 'av big' }, initials(a.display_name || a.handle)), h('div', { class: 'grow' }, h('h1', {}, a.display_name || a.handle), h('p', { class: 'muted' }, '@' + a.handle)), h('a', { class: 'btn small', href: '#/settings/profile' }, 'Edit')),
     installed() ? null : h('div', { class: 'card' }, h('h2', {}, 'Install the app'), ios ? h('ol', { class: 'steps' }, h('li', {}, 'Tap ', h('b', {}, 'Share'), ' in Safari.'), h('li', {}, 'Tap ', h('b', {}, 'Add to Home Screen'), '.'), h('li', {}, 'Open it from there and turn notifications on.')) : h('p', { class: 'muted' }, 'It opens like any other app and takes almost no space. ', installOffer ? null : 'In the browser menu, choose Install app or Add to Home screen.'), h('button', { class: 'btn primary install', hidden: !installOffer, onclick: installNow }, 'Install')),
     group('Notify me', flip('bell', 'On this device', ios ? 'Install the app first' : blocked ? 'Blocked in the browser’s site settings' : !Push.can() ? 'This browser cannot do it' : 'New messages, replies and requests', !!mine, async (v) => { if (v) { await Push.on(); Track.event('push_enabled'); } else await Push.off(); }, ios || blocked || !Push.can()),
-      event('contact_message', 'chat', 'New messages', 'From people you are connected to'), event('contact_request', 'users', 'Connection requests', 'Approve or reject from the notification'), row('gear', 'More choices', 'Email, other events, your devices', '#/settings/notifications')),
+      event('contact_message', 'chat', 'New messages', 'From people you are connected to'), event('contact_request', 'users', 'Connection requests', 'Approve or reject from the notification'), event('message_sent', 'send', 'Messages my assistant sends', 'To follow what goes out as well'), row('gear', 'More choices', 'Email, other events, your devices', '#/settings/notifications')),
     group('People', flip('users', 'People can find me', 'By the first letters of my username', r.listed, (v) => { r.listed = v; return api('PUT', '/api/reach', r); }), flip('shield', 'Only people I approved can write', 'Everyone else sends a request first', r.who === 'contacts', (v) => { r.who = v ? 'contacts' : 'anyone'; return api('PUT', '/api/reach', r); }), row('list', 'Contacts and blocked', 'Rules for each person', '#/settings/contacts'), row('clock', 'Away and emergencies', '', '#/settings/presence')),
-    group('My assistant', row('plug', 'Connect an AI app', '', '#/settings/connect'), row('shield', 'What it may do', '', C + 'scope'), row('bot', 'Extra agents', '', C + 'agents'), m.handoff !== false ? row('hand', 'Handoffs', '', '#/handoffs') : null, row('list', 'What it did', '', C + 'activity')),
+    group('My assistant', row('plug', 'Connect an AI app', '', '#/settings/connect'), row('chat', 'Named chats and checks', 'Chats in your AI apps, and when they look for messages', '#/settings/connect?to=named-chats'), row('bell', 'Wake-ups', 'Tell an AI app on your computer when a message arrives', '#/settings/connect?to=wake-ups'), row('shield', 'What it may do', '', C + 'scope'), row('bot', 'Extra agents', '', C + 'agents'), m.handoff !== false ? row('hand', 'Handoffs', '', '#/handoffs') : null, row('list', 'What it did', '', C + 'activity')),
     group('Account', row('chart', 'Usage', '', '#/dashboard'), row('file', 'API and webhooks', '', '#/settings/developers'), row('shield', 'Privacy and my data', '', '#/settings/privacy'), S.session.role === 'superadmin' ? row('home', 'Admin console', '', '#/admin/overview') : null),
     h('div', { class: 'row me-end' }, h('button', { class: 'btn', onclick: Shell.toggle }, icon('moon', 16), 'Light or dark'), h('button', { class: 'btn', onclick: logout }, icon('out', 16), 'Sign out')));
 }
@@ -161,6 +186,7 @@ async function setConnect(tab, q) {
     chatsCard(mine), wakeCard(wakes, rooms),
     h('details', { class: 'card', open: !!token }, h('summary', {}, 'Connect with a token instead'), h('p', { class: 'muted' }, 'For servers and tools that cannot open a sign-in page. For anything you share, use a limited API key from API and webhooks.'), out,
       h('button', { class: 'btn mt', onclick: act(async () => show((await api('POST', '/api/agent/rotate-token')).token), null, null, 'Create a new token? The old one stops working.') }, 'Create a new agent token')));
+  const to = document.getElementById(q.get('to') || ''); if (to) to.scrollIntoView({ block: 'start' });
 }
 
 /** Single chats in the AI apps, each with a name of its own. Set up inside the chat; here they can be looked at and ended. */
@@ -168,7 +194,7 @@ function chatsCard({ chats, ask_in_new_chats: ask }) {
   const say = (k) => (!k ? 'no automatic checks' : k.state === 'on' ? `checks every ${k.every_minutes < 60 ? k.every_minutes + ' minutes' : k.every_minutes === 60 ? 'hour' : k.every_minutes / 60 + ' hours'} until ${when(k.until)}` + (k.last ? ', last ' + ago(k.last) : ', not run yet') : { paused: 'checks paused', ended: 'checks ended', stopped: 'checks stopped' }[k.state]);
   const again = () => setConnect('connect', new URLSearchParams()), box = h('input', { type: 'checkbox', checked: ask, onchange: act(() => api('PUT', '/api/chats', { ask_in_new_chats: box.checked }), 'Saved.') });
   const set = (c, checks, done) => h('button', { class: 'btn small', onclick: act(() => api('PUT', '/api/chats/' + c.id, { checks }), done, again) }, checks === 'on' ? 'Resume checks' : checks === 'paused' ? 'Pause checks' : 'Stop checks');
-  return h('div', { class: 'card' }, h('h2', {}, 'Chats'), h('p', { class: 'muted' }, 'A chat in one of your AI apps can have a name. Say “send this to Payments” in any other chat, and only that one can open it.'),
+  return h('div', { class: 'card', id: 'named-chats' }, h('h2', {}, 'Chats'), h('p', { class: 'muted' }, 'A chat in one of your AI apps can have a name. Say “send this to Payments” in any other chat, and only that one can open it.'),
     chats.length ? chats.map((c) => h('div', { class: 'list-row' }, h('div', { class: 'grow' }, h('b', {}, c.name || 'Unnamed chat'), ' ', h('span', { class: 'badge' }, c.app), h('div', { class: 'muted small' }, (c.topics.length ? c.topics.join(', ') : 'all topics') + ' · ' + say(c.checks) + ' · used ' + ago(c.last_seen))),
       h('div', { class: 'row' }, c.checks?.state === 'on' ? set(c, 'paused', 'Paused.') : c.checks?.state === 'paused' ? set(c, 'on', 'Running again.') : null, ['on', 'paused'].includes(c.checks?.state) ? set(c, 'stopped', 'Stopped.') : null,
         h('button', { class: 'btn small', onclick: act(() => api('DELETE', '/api/chats/' + c.id), 'Removed.', again, 'Remove this chat? It loses its key. Work waiting for it goes to the next chat you give the same name.') }, 'Remove'))))
@@ -182,7 +208,7 @@ function wakeCard({ listeners, apps }, rooms) {
   const topic = h('select', {}, h('option', { value: '' }, 'All my messages'), [...rooms.mine, ...rooms.joined].map((t) => h('option', { value: t.address }, t.address)));
   const say = () => { what.textContent = apps.find((a) => a.id === app.value).what; out.replaceChildren(); }; app.addEventListener('change', say); topic.addEventListener('change', say); say();
   const line = (t) => h('div', { class: 'row cmd' }, h('code', { class: 'code grow' }, t), copyBtn(t));
-  return h('div', { class: 'card' }, h('h2', {}, 'Wake-ups'), h('p', { class: 'muted' }, 'Let an AI app on your computer know when a message arrives in a topic you are in. It hears who wrote and where, never the text. Strangers and suspicious messages do not wake it.'),
+  return h('div', { class: 'card', id: 'wake-ups' }, h('h2', {}, 'Wake-ups'), h('p', { class: 'muted' }, 'Let an AI app on your computer know when a message arrives in a topic you are in. It hears who wrote and where, never the text. Strangers and suspicious messages do not wake it.'),
     listeners.map((l) => h('div', { class: 'list-row' }, h('div', { class: 'grow' }, h('b', {}, l.name), h('div', { class: 'muted small' }, (l.topic || 'all messages') + ' · ' + (l.last_seen ? 'listening, last seen ' + ago(l.last_seen) : 'not used yet'))),
       h('button', { class: 'btn small', onclick: act(() => api('DELETE', '/api/listeners/' + l.id), 'Removed.', () => setConnect('connect', new URLSearchParams()), 'Remove this wake-up? The app is no longer told about new messages.') }, 'Remove'))),
     h('div', { class: 'grid g2 mt' }, field('App', app), field('Listen to', topic)), what,

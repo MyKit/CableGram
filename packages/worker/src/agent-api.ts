@@ -16,6 +16,7 @@ import { HttpError, randomToken, sha256Hex } from './util.js';
 import { publicTopicsFor } from './routing.js';
 import { scopeFor } from './devapi.js';
 import { chatByKey } from './chats.js';
+import { notifySent } from './notify.js';
 import { createHandoff, listHandoffs, loadHandoff } from './handoff.js';
 
 /** The protocol HTTP API (/v1), authenticated with an agent token. Used by SDKs, scripts and the stdio MCP server. */
@@ -58,6 +59,8 @@ agentApi.post('/v1/messages', async (c) => {
   const me = c.get('me');
   const r = await sendMessage(c.env.DB, me, await readJson(c), { waitUntil: waitUntilOf(c) });
   if (!r.duplicate) await logActivity(c.env.DB, me.account_id, 'agent', 'message_sent', { thread_id: r.message.thread_id, intent: r.message.intent, seq: r.message.seq, via: 'http' });
+  const told = r.duplicate ? Promise.resolve() : notifySent(c.env.DB, me, [r.message.thread_id]), later = waitUntilOf(c);
+  if (later) later(told); else await told;
   return c.json({ message: r.message, thread_created: r.thread_created, ...(r.duplicate ? { duplicate: true } : {}) }, r.duplicate ? 200 : 201);
 });
 

@@ -21,6 +21,7 @@ export const EVENT_CATALOG = [
   { key: 'unknown_message', label: 'More messages from someone not yet approved', description: 'Follow-ups from a sender you have not decided on.', default: true },
   { key: 'topic_message', label: 'Message on one of your topics', description: 'A message in one of your topics or in a topic you joined.', default: true },
   { key: 'request_update', label: 'News about your requests', description: 'Someone accepted your connection request or asked you a question.', default: true },
+  { key: 'message_sent', label: 'Message sent by your assistant', description: 'Your AI app wrote to somebody for you. To follow what goes out as well.', default: false },
   { key: 'auto_reply_sent', label: 'Automatic reply sent', description: 'An automatic reply was sent for you.', default: false },
   { key: 'emergency', label: 'Emergency message', description: 'An approved contact marked a message as an emergency. Breaks through away status and quiet hours.', default: true },
   { key: 'follow_up', label: 'Follow-up due', description: 'A reminder you set for a conversation is due.', default: true },
@@ -112,6 +113,17 @@ export async function notifyAccount(db: D1Database, accountId: string, event: Ev
   } catch (e) {
     console.error('notify failed', safeError(e));
   }
+}
+
+/** An AI app wrote to somebody. Off unless the person wants to follow that too, so it looks at their choice before anything else. */
+export async function notifySent(db: D1Database, me: { id: string; account_id: string | null }, threads: string[]) {
+  if (!me.account_id || !threads.length) return;
+  try {
+    if (!eventEnabled(await loadNotify(db, me.account_id), 'message_sent')) return;
+    const names = (await db.prepare(`select distinct coalesce(r.address, p.handle) as name from thread_participants tp join participants p on p.id = tp.participant_id left join topic_rooms r on r.thread_id = tp.thread_id where tp.thread_id in (select value from json_each(?1)) and (tp.participant_id <> ?2 or r.address is not null) limit 50`).bind(JSON.stringify(threads), me.id).all<{ name: string }>()).results.map((x) => x.name);
+    if (!names.length) return;
+    await notifyAccount(db, me.account_id, 'message_sent', `Your assistant wrote to ${names.slice(0, 3).join(', ')}${names.length > 3 ? ` and ${names.length - 3} more` : ''}.`, { path: `/app#/thread/${threads[0]}` });
+  } catch (e) { console.error('notify failed', safeError(e)); }
 }
 
 /** Called after a message is stored. Picks the single most important event for each recipient. Alerts never contain message content. */
